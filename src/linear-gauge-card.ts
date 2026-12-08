@@ -1,752 +1,894 @@
-import { LitElement, html, css, PropertyValues, nothing, CSSResultGroup } from 'lit';
-import { state } from 'lit/decorators.js';
-import { actionHandler } from './action-handler';
+import { LitElement, html, css, nothing, PropertyValues, TemplateResult } from 'lit';
+import { property, state } from 'lit/decorators.js';
+import { classMap } from 'lit/directives/class-map.js';
+import { ifDefined } from 'lit/directives/if-defined.js';
+import { styleMap } from 'lit/directives/style-map.js';
+import { mdiAlertCircleOutline } from '@mdi/js';
+import { actionHandler, ActionType } from './action-handler';
+import { cssColor, cssTint } from './colors';
 import {
-  HomeAssistant,
+  CARD_NAME,
+  CARD_TAG,
+  CARD_VERSION,
+  DEFAULT_DIAL,
+  DEFAULT_HISTORY,
+  DEFAULT_MAX,
+  DEFAULT_MIN,
+  DOCS_URL,
+  EDITOR_TAG,
+  GRID_ROW_GAP,
+  GRID_ROW_HEIGHT,
+  REFERENCE_LENGTH,
+  VERTICAL_LENGTH,
+} from './const';
+import { computeLayout, crossSize, GaugeLayout, renderGauge } from './gauge-renderer';
+import { fetchHistory, HistoryCache, HISTORY_REFRESH_MS } from './history';
+import {
   HassEntity,
-  LinearGaugeCardConfig,
   HistoryData,
-  ActionConfig,
+  HomeAssistant,
+  LinearGaugeCardConfig,
+  LovelaceCardEditor,
+  LovelaceGridOptions,
+  ValuePosition,
   WarningConfig,
 } from './types';
-import {
-  CARD_VERSION,
-  CARD_TAG,
-  EDITOR_TAG,
-  DEFAULT_CONFIG,
-  DEFAULT_DIAL,
-  DEFAULT_DISPLAY,
-  DEFAULT_HISTORY,
-} from './const';
-import {
-  computeLayout,
-  GaugeLayout,
-  renderTrack,
-  renderSegments,
-  renderWarnings,
-  renderMajorTicks,
-  renderMinorTicks,
-  renderDial,
-  renderHistory,
-} from './gauge-renderer';
-import { fetchHistory, HistoryCache } from './history';
+import { clamp, fireEvent, niceCeil, toNumber, withDefaults } from './utils';
 
-// Log version
+const NUMERIC_DOMAINS = ['sensor', 'input_number', 'number', 'counter'];
+const UNAVAILABLE_STATES = ['unavailable', 'unknown'];
+// In a fixed-height grid cell the gauge may shrink this far before it clips.
+const MIN_AUTO_SCALE = 0.6;
+// Past this the gauge only gets longer, so very wide cards do not get a huge track and labels.
+const MAX_AUTO_SCALE = 2;
+
 console.info(
   `%c LINEAR-GAUGE-CARD %c v${CARD_VERSION} `,
   'color: white; background: #555; font-weight: bold; padding: 2px 6px; border-radius: 4px 0 0 4px;',
   'color: white; background: #1976D2; font-weight: bold; padding: 2px 6px; border-radius: 0 4px 4px 0;',
 );
 
-// Register card for the picker
-(window as any).customCards = (window as any).customCards || [];
-(window as any).customCards.push({
-  type: CARD_TAG,
-  name: 'Linear Gauge Card',
-  description: 'A customizable linear gauge with segments, ticks, dial, and history markers',
-  preview: true,
-  documentationURL: 'https://github.com/your-user/linear-gauge-ha',
-});
+function isNumericEntity(hass: HomeAssistant, entityId: string): boolean {
+  const stateObj = hass.states[entityId];
+  return (
+    !!stateObj &&
+    NUMERIC_DOMAINS.includes(entityId.split('.')[0]) &&
+    stateObj.state.trim() !== '' &&
+    !isNaN(Number(stateObj.state))
+  );
+}
+
+/**
+ * A starting config that already fits the entity: its own min/max when it has
+ * them, otherwise 0–100 widened to a round number around the current value.
+ */
+function suggestConfig(hass: HomeAssistant, entityId: string): LinearGaugeCardConfig {
+  const config: LinearGaugeCardConfig = { type: `custom:${CARD_TAG}`, entity: entityId };
+  const stateObj = hass.states[entityId];
+  const attributes = stateObj?.attributes ?? {};
+  const min = Number(attributes.min);
+  const max = Number(attributes.max);
+  if (Number.isFinite(min) && Number.isFinite(max) && max > min) {
+    config.min = min;
+    config.max = max;
+    return config;
+  }
+  const value = Number(stateObj?.state);
+  if (Number.isFinite(value) && attributes.unit_of_measurement !== '%') {
+    if (value > DEFAULT_MAX) config.max = niceCeil(value * 1.2);
+    if (value < DEFAULT_MIN) config.min = -niceCeil(-value * 1.2);
+  }
+  return config;
+}
+
+interface DisplayValue {
+  text: string;
+  unavailable: boolean;
+}
 
 export class LinearGaugeCard extends LitElement {
   private static _instanceCounter = 0;
 
-  private _hass?: HomeAssistant;
-  @state() private _config!: LinearGaugeCardConfig;
-  @state() private _historyData: HistoryData | null = null;
+  @property({ attribute: false }) public hass?: HomeAssistant;
 
-  private _historyFetchTimer?: ReturnType<typeof setTimeout>;
-  private _historyCache: { current: HistoryCache | null } = { current: null };
-  private _cachedLayout?: GaugeLayout;
+  /** Set by Home Assistant: `grid` inside a sections view, `panel` in a panel view. */
+  @property({ attribute: false }) public layout?: string;
+
+  /** Set by Home Assistant while the card is shown in an editor or picker preview. */
+  @property({ type: Boolean }) public preview = false;
+
+  @state() private _config?: LinearGaugeCardConfig;
+  @state() private _history: HistoryData | null = null;
+  /** Measured size of the gauge container, in px. */
+  @state() private _size?: { width: number; height: number };
+  @state() private _animate = false;
+
   private _instanceId = `lg-${LinearGaugeCard._instanceCounter++}`;
-  private _activeWarningIndices: Set<number> = new Set();
+  private _historyCache: { current: HistoryCache | null } = { current: null };
+  private _historyTimer?: number;
+  private _resizeObserver?: ResizeObserver;
+  private _observed?: Element;
+  /** Warning ranges the value was last seen in; `undefined` until first observed. */
+  private _activeWarnings?: Set<number>;
 
-  public get hass(): HomeAssistant {
-    return this._hass!;
-  }
+  // ---- Lovelace card API ----
 
-  public set hass(hass: HomeAssistant) {
-    const oldHass = this._hass;
-    this._hass = hass;
-
-    if (!oldHass || !this._config) {
-      this.requestUpdate('hass', oldHass);
-      return;
-    }
-
-    const entityId = this._config.entity;
-    if (oldHass.states[entityId] !== hass.states[entityId]) {
-      this.requestUpdate('hass', oldHass);
-    }
-  }
-
-  // ---- Lovelace Card API ----
-
-  public static async getConfigElement(): Promise<HTMLElement> {
+  public static async getConfigElement(): Promise<LovelaceCardEditor> {
     await import('./editor');
-    return document.createElement(EDITOR_TAG);
+    return document.createElement(EDITOR_TAG) as LovelaceCardEditor;
   }
 
-  public static getStubConfig(hass: HomeAssistant): Partial<LinearGaugeCardConfig> {
-    // Find a numeric sensor entity to use as default
-    const entities = Object.keys(hass.states).filter((eid) => {
-      if (!eid.startsWith('sensor.')) return false;
-      const val = parseFloat(hass.states[eid].state);
-      return !isNaN(val) && isFinite(val);
-    });
-    return {
-      entity: entities[0] ?? 'sensor.temperature',
-      min: 0,
-      max: 100,
-    };
+  public static getStubConfig(
+    hass: HomeAssistant,
+    entities: string[] = [],
+    entitiesFallback: string[] = [],
+  ): LinearGaugeCardConfig {
+    const pick = (ids: string[]) => ids.find((id) => isNumericEntity(hass, id));
+    const entity = pick(entities) ?? pick(entitiesFallback) ?? pick(Object.keys(hass.states)) ?? '';
+    return suggestConfig(hass, entity);
   }
 
   public setConfig(config: LinearGaugeCardConfig): void {
-    if (!config.entity) {
+    if (!config || typeof config !== 'object') {
+      throw new Error('Invalid configuration');
+    }
+    if (!config.entity || typeof config.entity !== 'string') {
       throw new Error('Please define an entity');
     }
-    const oldEntity = this._config?.entity;
-    this._config = {
-      ...DEFAULT_CONFIG,
-      ...config,
-      dial: { ...DEFAULT_DIAL, ...config.dial },
-      display: { ...DEFAULT_DISPLAY, ...config.display },
-      history: { ...DEFAULT_HISTORY, ...config.history },
-    } as LinearGaugeCardConfig;
-    this._cachedLayout = computeLayout(this._config);
 
-    if (oldEntity && oldEntity !== this._config.entity) {
-      this._historyData = null;
-      this._historyCache.current = null;
-      this._activeWarningIndices = new Set();
+    for (const key of ['segments', 'warnings'] as const) {
+      const list = config[key];
+      if (list !== undefined && list !== null && !Array.isArray(list)) {
+        throw new Error(`"${key}" must be a list`);
+      }
     }
+
+    const previous = this._config;
+    const entityChanged = !!previous && previous.entity !== config.entity;
+    if (entityChanged) {
+      this._history = null;
+      this._historyCache.current = null;
+    }
+    // Active warnings are tracked by position in the list, so a changed list
+    // starts again from a fresh baseline instead of notifying for a range the
+    // value was already in.
+    if (entityChanged || JSON.stringify(previous?.warnings) !== JSON.stringify(config.warnings)) {
+      this._activeWarnings = undefined;
+    }
+    this._config = config;
   }
 
   public getCardSize(): number {
+    return Math.max(1, Math.ceil(this._estimateHeight() / 50));
+  }
+
+  public getGridOptions(): LovelaceGridOptions {
+    const rows = Math.max(
+      1,
+      Math.ceil((this._estimateHeight() + GRID_ROW_GAP) / (GRID_ROW_HEIGHT + GRID_ROW_GAP)),
+    );
     if (this._config?.orientation === 'vertical') {
-      return 6;
+      return { columns: 3, rows, min_columns: 3, min_rows: 3 };
     }
-    return this._estimateHorizontalRows();
+    return { columns: 6, rows, min_columns: 3, min_rows: 1 };
   }
 
-  public getGridOptions(): { rows: number; columns: number; min_rows: number; min_columns: number } {
-    if (!this._config) {
-      return { rows: 2, columns: 6, min_rows: 1, min_columns: 3 };
+  /** Natural card height in px, used to reserve dashboard space before the card is laid out. */
+  private _estimateHeight(): number {
+    const config = this._config;
+    if (!config) return 100;
+
+    const condensed = config.condensed === true;
+    const vertical = config.orientation === 'vertical';
+    const dial = withDefaults(DEFAULT_DIAL, config.dial);
+    const position = this._valuePosition();
+    const valueHeight = toNumber(dial.valueFontSize, DEFAULT_DIAL.valueFontSize) * 1.2 + 10;
+    const padding = this._padding() ?? (condensed ? 4 : 12);
+    const gap = condensed ? 2 : 8;
+
+    const showName = this._showName();
+    const headerValue = position === 'right' || position === 'left';
+    let header = 0;
+    if (vertical) {
+      header = (showName ? 20 : 0) + (headerValue ? valueHeight : 0);
+    } else if (showName || headerValue) {
+      header = Math.max(showName ? 20 : 0, headerValue ? valueHeight : 0);
     }
-    if (this._config.orientation === 'vertical') {
-      return { rows: 6, columns: 3, min_rows: 3, min_columns: 3 };
-    }
-    const rows = this._estimateHorizontalRows();
-    return { rows, columns: 6, min_rows: 1, min_columns: 3 };
+
+    const scale = this._fixedScale() ?? 1;
+    const gauge = vertical
+      ? toNumber(config.height, VERTICAL_LENGTH)
+      : crossSize(config) * scale;
+
+    return (
+      padding * 2 +
+      (header ? header + gap : 0) +
+      gauge +
+      (position === 'below' ? valueHeight + gap : 0)
+    );
   }
 
-  private _estimateHorizontalRows(): number {
-    if (!this._config) return 2;
-    if (this._config.height) {
-      return Math.max(1, Math.ceil(this._config.height / 50));
-    }
+  // ---- Config helpers ----
 
-    const condensed = this._config.condensed === true;
-    if (condensed) {
-      return 1;
-    }
+  private _showName(): boolean {
+    return this._config?.show_name !== false && this._config?.name !== false;
+  }
 
-    const dial = { ...DEFAULT_DIAL, ...this._config.dial };
-    const showName = this._config.show_name !== false;
-    const valuePosition = dial.valuePosition ?? 'right';
-    const isBoxInline = valuePosition === 'box-start' || valuePosition === 'box-end';
-    const showHeaderValue = dial.showValue && valuePosition !== 'inside' && !isBoxInline;
-    const headerVisible = (showName && this._config.name !== false) || showHeaderValue;
-    const headerHeight = headerVisible ? 28 : 0;
-    const contentPadding = 24;
-    const layout = this._cachedLayout ?? computeLayout(this._config);
-    const estimatedPx = headerHeight + contentPadding + layout.svgHeight;
+  /** Normalises the legacy `above` / `inside` positions. */
+  private _valuePosition(): Exclude<ValuePosition, 'above' | 'inside'> | 'none' {
+    const dial = withDefaults(DEFAULT_DIAL, this._config?.dial);
+    if (dial.showValue === false || dial.valuePosition === 'inside') return 'none';
+    if (dial.valuePosition === 'above') return 'right';
+    return dial.valuePosition;
+  }
 
-    return Math.max(1, Math.ceil(estimatedPx / 50));
+  private _padding(): number | undefined {
+    const padding = this._config?.display?.padding;
+    return padding === undefined || padding === null ? undefined : Math.max(0, toNumber(padding, 0));
+  }
+
+  /** Pixels per drawing unit when it does not depend on the card size. */
+  private _fixedScale(): number | undefined {
+    const scale = toNumber(this._config?.display?.scale, 0);
+    if (scale > 0) return scale;
+    return this._config?.condensed ? 1 : undefined;
+  }
+
+  /** True when the dashboard dictates the card height (sections view with a row count). */
+  private _fixedHeight(): boolean {
+    return this.layout === 'grid' && this._config?.grid_options?.rows !== 'auto';
+  }
+
+  private _hasAction(): boolean {
+    const config = this._config;
+    if (!config) return false;
+    const active = (action?: { action: string }) => !!action && action.action !== 'none';
+    return (
+      !config.tap_action ||
+      active(config.tap_action) ||
+      active(config.hold_action) ||
+      active(config.double_tap_action)
+    );
   }
 
   // ---- Lifecycle ----
 
-  protected updated(changedProps: PropertyValues): void {
-    super.updated(changedProps);
-
-    if (changedProps.has('hass') && this._config) {
-      const histCfg = { ...DEFAULT_HISTORY, ...this._config.history };
-      if (histCfg.enabled) {
-        this._scheduleHistoryFetch();
-      }
-      this._checkWarningNotifications();
+  public connectedCallback(): void {
+    super.connectedCallback();
+    this._historyTimer = window.setInterval(() => this._loadHistory(), HISTORY_REFRESH_MS);
+    if (this.hasUpdated) {
+      this._observeGauge();
+      this._loadHistory();
     }
   }
 
-  private _scheduleHistoryFetch(): void {
-    if (this._historyFetchTimer) return;
-    this._historyFetchTimer = setTimeout(async () => {
-      this._historyFetchTimer = undefined;
-      if (!this.hass || !this._config) return;
-      const histCfg = { ...DEFAULT_HISTORY, ...this._config.history };
-      const data = await fetchHistory(this.hass, this._config.entity, histCfg.hours, this._historyCache);
-      if (data) {
-        this._historyData = data;
-      }
-    }, 100);
+  public disconnectedCallback(): void {
+    super.disconnectedCallback();
+    window.clearInterval(this._historyTimer);
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = undefined;
+    this._observed = undefined;
   }
 
-  disconnectedCallback(): void {
-    super.disconnectedCallback();
-    if (this._historyFetchTimer) {
-      clearTimeout(this._historyFetchTimer);
+  protected shouldUpdate(changed: PropertyValues): boolean {
+    if (changed.size > 1 || !changed.has('hass')) return true;
+    const oldHass = changed.get('hass') as HomeAssistant | undefined;
+    if (!oldHass || !this.hass || !this._config) return true;
+    const entity = this._config.entity;
+    return (
+      oldHass.states[entity] !== this.hass.states[entity] ||
+      oldHass.entities !== this.hass.entities || // display precision
+      oldHass.locale !== this.hass.locale ||
+      oldHass.localize !== this.hass.localize
+    );
+  }
+
+  protected updated(changed: PropertyValues): void {
+    this._observeGauge();
+
+    if (changed.has('_config') || (changed.has('hass') && !changed.get('hass'))) {
+      this._loadHistory();
+    }
+    if (changed.has('hass') || changed.has('_config')) {
+      this._checkWarningNotifications();
+    }
+    // Transitions stay off until the gauge has its real size, so it does not
+    // sweep in from a placeholder layout.
+    if (!this._animate && this._size) {
+      requestAnimationFrame(() => requestAnimationFrame(() => (this._animate = true)));
+    }
+  }
+
+  private _observeGauge(): void {
+    const gauge = this.renderRoot.querySelector('.gauge') ?? undefined;
+    if (gauge === this._observed) return;
+
+    this._resizeObserver?.disconnect();
+    this._observed = gauge;
+    if (!gauge) return;
+
+    this._resizeObserver ??= new ResizeObserver((entries) => {
+      const rect = entries[entries.length - 1].contentRect;
+      const next = { width: Math.round(rect.width * 2) / 2, height: Math.round(rect.height * 2) / 2 };
+      if (this._size?.width === next.width && this._size.height === next.height) return;
+      if (next.width === 0 && next.height === 0) return; // hidden (e.g. inactive tab)
+      this._size = next;
+      this._animate = false;
+    });
+    this._resizeObserver.observe(gauge);
+  }
+
+  // ---- History ----
+
+  private async _loadHistory(): Promise<void> {
+    const config = this._config;
+    const hass = this.hass;
+    if (!config || !hass || !this.isConnected) return;
+
+    const history = withDefaults(DEFAULT_HISTORY, config.history);
+    if (!history.enabled) {
+      this._history = null;
+      return;
+    }
+    const hours = Math.max(0.1, toNumber(history.hours, DEFAULT_HISTORY.hours));
+    const data = await fetchHistory(hass, config.entity, hours, this._historyCache);
+    if (this._config?.entity === config.entity) {
+      this._history = data;
     }
   }
 
   // ---- Warning actions ----
 
-  private _getActiveWarning(value: number): WarningConfig | null {
-    const warnings = this._config?.warnings ?? [];
-    for (const w of warnings) {
-      if (value >= w.from && value <= w.to) return w;
-    }
-    return null;
+  private _warningIndices(value: number): Set<number> {
+    const active = new Set<number>();
+    (this._config?.warnings ?? []).forEach((warning, idx) => {
+      if (value >= warning.from && value <= warning.to) active.add(idx);
+    });
+    return active;
   }
 
-  private _getActiveWarningIndices(value: number): Set<number> {
-    const result = new Set<number>();
-    const warnings = this._config?.warnings ?? [];
-    for (let i = 0; i < warnings.length; i++) {
-      if (value >= warnings[i].from && value <= warnings[i].to) {
-        result.add(i);
-      }
-    }
-    return result;
-  }
-
+  /**
+   * Sends a warning's notification when the value *enters* its range. The
+   * first reading only sets the baseline, so loading a dashboard (or editing
+   * the card) never re-sends a notification for a value already in range.
+   */
   private _checkWarningNotifications(): void {
-    if (!this.hass || !this._config) return;
-    const stateObj = this.hass.states[this._config.entity];
-    if (!stateObj) return;
-    const value = parseFloat(stateObj.state);
-    if (isNaN(value)) return;
+    const config = this._config;
+    const hass = this.hass;
+    if (!config || !hass || this.preview) return;
 
-    const warnings = this._config.warnings ?? [];
-    const currentActive = this._getActiveWarningIndices(value);
-    const previousActive = this._activeWarningIndices;
+    const stateObj = hass.states[config.entity];
+    const value = stateObj ? parseFloat(stateObj.state) : NaN;
+    if (!stateObj || !Number.isFinite(value)) return;
 
-    for (const idx of currentActive) {
-      if (!previousActive.has(idx)) {
-        const warn = warnings[idx];
-        if (warn.notification?.enabled) {
-          this._fireWarningNotification(warn, stateObj);
-        }
+    const current = this._warningIndices(value);
+    const previous = this._activeWarnings;
+    this._activeWarnings = current;
+    if (!previous) return;
+
+    for (const idx of current) {
+      const warning = config.warnings![idx];
+      if (!previous.has(idx) && warning.notification?.enabled) {
+        this._sendNotification(warning, stateObj);
       }
     }
-
-    this._activeWarningIndices = currentActive;
   }
 
-  private _fireWarningNotification(warn: WarningConfig, stateObj: HassEntity): void {
-    const friendlyName = stateObj.attributes.friendly_name ?? stateObj.entity_id;
-    const label = warn.label ?? `${warn.from}–${warn.to}`;
-    const title = warn.notification!.title || friendlyName;
-    const message = warn.notification!.message || `Value entered warning range: ${label}`;
-    const serviceStr = warn.notification!.service || 'persistent_notification.create';
-    const [domain, service] = serviceStr.split('.');
+  private _sendNotification(warning: WarningConfig, stateObj: HassEntity): void {
+    const notification = warning.notification!;
+    const [domain, service] = (notification.service || 'persistent_notification.create').split('.', 2);
+    if (!domain || !service) return;
 
-    this.hass.callService(domain, service, { title, message });
+    const name = (this._config!.name || stateObj.attributes.friendly_name || stateObj.entity_id) as string;
+    const range = warning.label ?? `${warning.from}–${warning.to}`;
+    const data: Record<string, unknown> = {
+      title: notification.title || name,
+      message:
+        notification.message ||
+        `${name} is ${this._displayValue(stateObj).text} (warning range ${range})`,
+    };
+    if (domain === 'persistent_notification' && service === 'create') {
+      // Several open dashboards then update one notification instead of stacking copies.
+      data.notification_id = `linear_gauge_${stateObj.entity_id}_${warning.from}_${warning.to}`;
+    }
+
+    this.hass!.callService(domain, service, data).catch((err: unknown) => {
+      console.warn(`Linear Gauge Card: could not call ${domain}.${service}`, err);
+    });
+  }
+
+  // ---- Value formatting ----
+
+  private _localize(key: string, fallback: string): string {
+    return this.hass?.localize?.(key) || fallback;
+  }
+
+  private _displayValue(stateObj: HassEntity): DisplayValue {
+    const hass = this.hass!;
+    const raw = stateObj.state;
+
+    if (UNAVAILABLE_STATES.includes(raw)) {
+      const fallback = raw === 'unavailable' ? 'Unavailable' : 'Unknown';
+      return { text: this._localize(`state.default.${raw}`, fallback), unavailable: true };
+    }
+
+    const value = parseFloat(raw);
+    const customUnit = this._config!.unit;
+
+    // Respect a display precision chosen in the entity settings; otherwise
+    // round to a compact precision so noisy sensors do not overflow the badge.
+    let override: string | undefined;
+    if (Number.isFinite(value) && typeof hass.entities?.[stateObj.entity_id]?.display_precision !== 'number') {
+      override = Number.isInteger(value) ? value.toString() : value.toFixed(Math.abs(value) >= 10 ? 1 : 2);
+    }
+
+    if (hass.formatEntityStateToParts) {
+      const parts = hass.formatEntityStateToParts(stateObj, override);
+      if (customUnit === undefined) {
+        return { text: parts.map((part) => part.value).join(''), unavailable: false };
+      }
+      const number = parts
+        .filter((part) => part.type !== 'unit')
+        .map((part) => part.value)
+        .join('')
+        .trim();
+      return { text: customUnit ? `${number} ${customUnit}` : number, unavailable: false };
+    }
+
+    const unit = customUnit ?? stateObj.attributes.unit_of_measurement ?? '';
+    const number = override ?? raw;
+    return { text: unit ? `${number} ${unit}` : number, unavailable: false };
   }
 
   // ---- Rendering ----
 
+  /** Resolves the drawing layout and the on-screen size of the SVG. */
+  private _gaugeGeometry(config: LinearGaugeCardConfig): { layout: GaugeLayout; style: Record<string, string> } {
+    const size = this._size;
+    const fixedScale = this._fixedScale();
+    const fixedHeight = this._fixedHeight();
+
+    if (config.orientation === 'vertical') {
+      const scale = fixedScale ?? 1;
+      const lengthPx =
+        fixedHeight && size && size.height > 0 ? size.height : toNumber(config.height, VERTICAL_LENGTH);
+      const layout = computeLayout(config, Math.max(20, lengthPx / scale));
+      return {
+        layout,
+        style: { width: `${layout.width * scale}px`, height: `${lengthPx}px` },
+      };
+    }
+
+    if (!size || size.width <= 0) {
+      // Not measured yet: draw at the reference length and let the viewBox scale it.
+      const layout = computeLayout(config, REFERENCE_LENGTH);
+      return {
+        layout,
+        style: {
+          width: '100%',
+          height: fixedScale === undefined ? 'auto' : `${layout.height * fixedScale}px`,
+        },
+      };
+    }
+
+    // Scale with the card, but never below 1:1 so labels stay readable on narrow cards.
+    let scale = fixedScale ?? clamp(size.width / REFERENCE_LENGTH, 1, MAX_AUTO_SCALE);
+    if (fixedScale === undefined && fixedHeight && size.height > 0) {
+      scale = Math.max(MIN_AUTO_SCALE, Math.min(scale, size.height / crossSize(config)));
+    }
+    const layout = computeLayout(config, size.width / scale);
+    return { layout, style: { width: '100%', height: `${layout.height * scale}px` } };
+  }
+
   protected render() {
-    if (!this._config || !this.hass) return nothing;
+    const config = this._config;
+    const hass = this.hass;
+    if (!config || !hass) return nothing;
 
-    const entityId = this._config.entity;
-    const stateObj: HassEntity | undefined = this.hass.states[entityId];
-
+    const stateObj = hass.states[config.entity];
     if (!stateObj) {
-      return html`
-        <ha-card>
-          <div class="warning">Entity not found: ${entityId}</div>
-        </ha-card>
-      `;
+      return this._renderMessage(
+        `${this._localize('ui.card.common.entity_not_found', 'Entity not found')}: ${config.entity}`,
+      );
     }
 
-    const showName = this._config.show_name !== false;
-    const name =
-      showName && this._config.name !== false
-        ? this._config.name ?? stateObj.attributes.friendly_name ?? entityId
-        : null;
-    const unit = this._config.unit ?? (stateObj.attributes.unit_of_measurement as string) ?? '';
+    const dial = withDefaults(DEFAULT_DIAL, config.dial);
+    const vertical = config.orientation === 'vertical';
+    const condensed = config.condensed === true;
+    const position = this._valuePosition();
+    const display = this._displayValue(stateObj);
+    const parsed = parseFloat(stateObj.state);
+    const value = !display.unavailable && Number.isFinite(parsed) ? parsed : null;
 
-    const layout = this._cachedLayout ?? computeLayout(this._config);
-    const dial = { ...DEFAULT_DIAL, ...this._config.dial };
-    const condensed = this._config.condensed === true;
-    const valuePosition = dial.valuePosition ?? 'right';
-    const isBoxInline = valuePosition === 'box-start' || valuePosition === 'box-end';
-    const showHeaderValue = dial.showValue && valuePosition !== 'inside' && !isBoxInline;
-    const showInlineBoxValue = dial.showValue && isBoxInline;
-    const headerVisible = name !== null || showHeaderValue;
-    const isHeaderValueLeft = showHeaderValue && valuePosition === 'left';
-    const headerRowClasses = [
-      'header-row',
-      isHeaderValueLeft ? 'value-left' : '',
-      showHeaderValue && name === null && isHeaderValueLeft ? 'value-only-left' : '',
-      showHeaderValue && name === null && !isHeaderValueLeft ? 'value-only-right' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const contentClasses = [
-      'card-content',
-      this._config.orientation === 'vertical' ? 'vertical' : 'horizontal',
-      condensed ? 'condensed' : '',
-      name === null ? 'name-hidden' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const name = this._showName()
+      ? (config.name as string | undefined) || stateObj.attributes.friendly_name || config.entity
+      : null;
 
-    const stateValue = stateObj.state;
-    const isUnavailable = stateValue === 'unavailable' || stateValue === 'unknown';
+    const warning =
+      value !== null ? (config.warnings ?? []).find((w) => value >= w.from && value <= w.to) : undefined;
 
-    if (isUnavailable) {
-      const unavailableLabel = stateValue === 'unavailable' ? 'Unavailable' : 'Unknown';
-      return html`
-        <ha-card
-          ${actionHandler({
-            hasHold: !!this._config.hold_action,
-            hasDoubleClick: !!this._config.double_tap_action,
-          })}
-          @action="${this._handleAction}"
-        >
-          <div class="${contentClasses}">
-            ${headerVisible
-              ? html`
-                  <div class="${headerRowClasses}">
-                    ${showHeaderValue && isHeaderValueLeft
-                      ? html`<div class="value-badge unavailable">${unavailableLabel}</div>`
-                      : ''}
-                    ${name !== null ? html`<div class="name">${name}</div>` : ''}
-                    ${showHeaderValue && !isHeaderValueLeft
-                      ? html`<div class="value-badge unavailable">${unavailableLabel}</div>`
-                      : ''}
-                  </div>
-                `
-              : ''}
-            ${showInlineBoxValue
-              ? html`
-                  <div class="gauge-inline-row">
-                    ${valuePosition === 'box-start'
-                      ? html`
-                          <div class="value-box unavailable" style="font-size:${dial.valueFontSize}px">
-                            ${unavailableLabel}
-                          </div>
-                        `
-                      : ''}
-                    <div class="gauge-container">
-                      <svg
-                        viewBox="0 0 ${layout.svgWidth} ${layout.svgHeight}"
-                        preserveAspectRatio="${condensed ? 'none' : 'xMidYMid meet'}"
-                        width="100%"
-                        height="${condensed ? layout.svgHeight : nothing}"
-                        class="gauge-svg unavailable-gauge"
-                      >
-                        ${renderTrack(layout, this._config.display ?? {})}
-                      </svg>
-                    </div>
-                    ${valuePosition === 'box-end'
-                      ? html`
-                          <div class="value-box unavailable" style="font-size:${dial.valueFontSize}px">
-                            ${unavailableLabel}
-                          </div>
-                        `
-                      : ''}
-                  </div>
-                `
-              : html`
-                  <div class="gauge-container">
-                    <svg
-                      viewBox="0 0 ${layout.svgWidth} ${layout.svgHeight}"
-                      preserveAspectRatio="${condensed ? 'none' : 'xMidYMid meet'}"
-                      width="100%"
-                      height="${condensed ? layout.svgHeight : nothing}"
-                      class="gauge-svg unavailable-gauge"
-                    >
-                      ${renderTrack(layout, this._config.display ?? {})}
-                    </svg>
-                  </div>
-                `}
-          </div>
-        </ha-card>
-      `;
+    // Fold the live value into the history range so the markers never lag behind it.
+    let history = this._history;
+    if (history && value !== null) {
+      history = { ...history, min: Math.min(history.min, value), max: Math.max(history.max, value) };
     }
 
-    const value = parseFloat(stateValue);
-    const numericValue = isNaN(value) ? null : value;
-    const displayValue = numericValue !== null ? this._formatValue(numericValue) : stateValue;
-    const displayValueWithUnit = unit ? `${displayValue} ${unit}` : displayValue;
-    const id = this._instanceId;
+    const { layout, style } = this._gaugeGeometry(config);
+    const interactive = this._hasAction();
+    const padding = this._padding();
+    const background = config.display?.backgroundColor;
 
-    const activeWarning = numericValue !== null ? this._getActiveWarning(numericValue) : null;
-    const cardBgStyle = activeWarning?.cardBackgroundColor
-      ? `background-color: ${activeWarning.cardBackgroundColor}`
-      : '';
-    const nameColorStyle = activeWarning?.headerTextColor
-      ? `color: ${activeWarning.headerTextColor}`
-      : '';
-    const renderDialBeforeTicks =
-      numericValue !== null && dial.style === 'bar-fill'
-        ? renderDial(numericValue, this._config, layout, id)
-        : '';
-    const renderDialAfterTicks =
-      numericValue !== null && dial.style !== 'bar-fill'
-        ? renderDial(numericValue, this._config, layout, id)
-        : '';
+    const valueStyle = styleMap({
+      'font-size': `${toNumber(dial.valueFontSize, DEFAULT_DIAL.valueFontSize)}px`,
+      color: display.unavailable ? '' : cssColor(dial.valueColor),
+    });
+    const valueTemplate = (cls: string) => html`
+      <div class="${cls} ${display.unavailable ? 'unavailable' : ''}" style=${valueStyle}>${display.text}</div>
+    `;
+    const headerValue = position === 'right' || position === 'left';
 
     return html`
       <ha-card
-        style="${cardBgStyle}"
-        ${actionHandler({
-          hasHold: !!this._config.hold_action,
-          hasDoubleClick: !!this._config.double_tap_action,
+        class=${classMap({
+          vertical,
+          horizontal: !vertical,
+          condensed,
+          interactive,
+          'fixed-height': this._fixedHeight(),
         })}
-        @action="${this._handleAction}"
+        style=${styleMap({
+          '--lg-padding': padding === undefined ? '' : `${padding}px`,
+          background: background && background !== 'none' ? cssColor(background) : '',
+        })}
+        role=${ifDefined(interactive ? 'button' : undefined)}
+        tabindex=${ifDefined(interactive ? '0' : undefined)}
+        aria-label=${ifDefined(interactive ? `${name ?? config.entity}: ${display.text}` : undefined)}
+        @action=${this._handleAction}
+        ${actionHandler({
+          hasHold: !!config.hold_action && config.hold_action.action !== 'none',
+          hasDoubleClick: !!config.double_tap_action && config.double_tap_action.action !== 'none',
+          disabled: !interactive,
+        })}
       >
-        <div class="${contentClasses}">
-          ${headerVisible
+        <div class="tint" style=${styleMap({ 'background-color': cssTint(warning?.cardBackgroundColor) })}></div>
+        <div class="content">
+          ${name !== null || headerValue
             ? html`
-                <div class="${headerRowClasses}">
-                  ${showHeaderValue && isHeaderValueLeft
-                    ? html`<div class="value-badge" style="font-size:${dial.valueFontSize}px; color:${dial.valueColor}">
-                        ${displayValueWithUnit}
+                <div class="header ${position === 'left' ? 'value-left' : ''}">
+                  ${position === 'left' ? valueTemplate('value-badge') : nothing}
+                  ${name !== null
+                    ? html`<div class="name" style=${styleMap({ color: cssColor(warning?.headerTextColor) })}>
+                        ${name}
                       </div>`
-                    : ''}
-                  ${name !== null ? html`<div class="name" style="${nameColorStyle}">${name}</div>` : ''}
-                  ${showHeaderValue && !isHeaderValueLeft
-                    ? html`<div class="value-badge" style="font-size:${dial.valueFontSize}px; color:${dial.valueColor}">
-                        ${displayValueWithUnit}
-                      </div>`
-                    : ''}
+                    : nothing}
+                  ${position === 'right' ? valueTemplate('value-badge') : nothing}
                 </div>
               `
-            : ''}
-          ${showInlineBoxValue
-            ? html`
-                <div class="gauge-inline-row">
-                  ${valuePosition === 'box-start'
-                    ? html`
-                        <div
-                          class="value-box"
-                          style="font-size:${dial.valueFontSize}px; color:${dial.valueColor}"
-                        >
-                          ${displayValueWithUnit}
-                        </div>
-                      `
-                    : ''}
-                  <div class="gauge-container">
-                    <svg
-                      viewBox="0 0 ${layout.svgWidth} ${layout.svgHeight}"
-                      preserveAspectRatio="${condensed ? 'none' : 'xMidYMid meet'}"
-                      width="100%"
-                      height="${condensed ? layout.svgHeight : nothing}"
-                      class="gauge-svg"
-                    >
-                      ${renderTrack(layout, this._config.display ?? {})}
-                      ${renderSegments(this._config.segments ?? [], layout, this._config.display ?? {}, id)}
-                      ${renderWarnings(this._config.warnings ?? [], layout, this._config.display ?? {}, id)}
-                      ${renderDialBeforeTicks}
-                      ${renderHistory(this._historyData, this._config, layout)}
-                      ${renderMajorTicks(this._config, layout)}
-                      ${renderMinorTicks(this._config, layout)}
-                      ${renderDialAfterTicks}
-                    </svg>
-                  </div>
-                  ${valuePosition === 'box-end'
-                    ? html`
-                        <div
-                          class="value-box"
-                          style="font-size:${dial.valueFontSize}px; color:${dial.valueColor}"
-                        >
-                          ${displayValueWithUnit}
-                        </div>
-                      `
-                    : ''}
-                </div>
-              `
-            : html`
-                <div class="gauge-container">
-                  <svg
-                    viewBox="0 0 ${layout.svgWidth} ${layout.svgHeight}"
-                    preserveAspectRatio="${condensed ? 'none' : 'xMidYMid meet'}"
-                    width="100%"
-                    height="${condensed ? layout.svgHeight : nothing}"
-                    class="gauge-svg"
-                  >
-                    ${renderTrack(layout, this._config.display ?? {})}
-                    ${renderSegments(this._config.segments ?? [], layout, this._config.display ?? {}, id)}
-                    ${renderWarnings(this._config.warnings ?? [], layout, this._config.display ?? {}, id)}
-                    ${renderDialBeforeTicks}
-                    ${renderHistory(this._historyData, this._config, layout)}
-                    ${renderMajorTicks(this._config, layout)}
-                    ${renderMinorTicks(this._config, layout)}
-                    ${renderDialAfterTicks}
-                  </svg>
-                </div>
-              `}
+            : nothing}
+          <div class="gauge-row">
+            ${position === 'box-start' ? valueTemplate('value-box') : nothing}
+            <div
+              class="gauge"
+              role="meter"
+              aria-label=${name ?? config.entity}
+              aria-valuemin=${layout.min}
+              aria-valuemax=${layout.max}
+              aria-valuenow=${ifDefined(value ?? undefined)}
+              aria-valuetext=${display.text}
+            >
+              <svg
+                class=${classMap({ 'gauge-svg': true, animate: this._animate, unavailable: value === null })}
+                viewBox="0 0 ${layout.width} ${layout.height}"
+                style=${styleMap(style)}
+                aria-hidden="true"
+              >
+                ${renderGauge({ config, layout, id: this._instanceId, value, history })}
+              </svg>
+            </div>
+            ${position === 'box-end' ? valueTemplate('value-box') : nothing}
+          </div>
+          ${position === 'below' ? html`<div class="footer">${valueTemplate('value-badge')}</div>` : nothing}
         </div>
       </ha-card>
     `;
   }
 
-  private _formatValue(value: number): string {
-    // Format to reasonable precision
-    if (Number.isInteger(value)) return value.toString();
-    if (Math.abs(value) >= 100) return value.toFixed(1);
-    if (Math.abs(value) >= 10) return value.toFixed(1);
-    return value.toFixed(2);
+  private _renderMessage(message: string): TemplateResult {
+    return html`
+      <ha-card class="message">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d=${mdiAlertCircleOutline}></path></svg>
+        <span>${message}</span>
+      </ha-card>
+    `;
   }
 
-  private _handleAction(ev: CustomEvent): void {
-    const action = ev.detail?.action ?? 'tap';
-    let actionConfig: ActionConfig | undefined;
-
-    switch (action) {
-      case 'hold':
-        actionConfig = this._config.hold_action;
-        break;
-      case 'double_tap':
-        actionConfig = this._config.double_tap_action;
-        break;
-      case 'tap':
-      default:
-        actionConfig = this._config.tap_action;
-        break;
-    }
-
-    if (!actionConfig) {
-      this._fireMoreInfo();
-      return;
-    }
-
-    this._fireAction(actionConfig);
-  }
-
-  private _fireMoreInfo(): void {
-    const event = new CustomEvent('hass-more-info', {
-      composed: true,
-      bubbles: true,
-      detail: { entityId: this._config.entity },
-    });
-    this.dispatchEvent(event);
-  }
-
-  private _fireAction(actionConfig: ActionConfig): void {
-    switch (actionConfig.action) {
-      case 'more-info':
-        this._fireMoreInfo();
-        break;
-      case 'navigate':
-        if (actionConfig.navigation_path) {
-          window.history.pushState(null, '', actionConfig.navigation_path);
-          const navEvent = new Event('location-changed', { composed: true, bubbles: true });
-          window.dispatchEvent(navEvent);
-        }
-        break;
-      case 'url':
-        if (actionConfig.url_path) window.open(actionConfig.url_path);
-        break;
-      case 'call-service':
-        if (actionConfig.service) {
-          const [domain, service] = actionConfig.service.split('.');
-          this.hass.callService(domain, service, actionConfig.service_data ?? {});
-        }
-        break;
-      case 'none':
-        break;
-    }
+  private _handleAction(ev: CustomEvent<{ action: ActionType }>): void {
+    // Home Assistant resolves the action (more-info, navigate, perform-action,
+    // confirmation, …) from the card config.
+    fireEvent(this, 'hass-action', { config: this._config, action: ev.detail.action });
   }
 
   // ---- Styles ----
 
-  static get styles(): CSSResultGroup {
-    return css`
-      :host {
-        display: block;
-      }
+  static styles = css`
+    :host {
+      display: block;
+      height: 100%;
+    }
 
-      ha-card {
-        cursor: pointer;
-        overflow: hidden;
-        transition: background-color 0.3s ease;
-      }
+    ha-card {
+      position: relative;
+      height: 100%;
+      box-sizing: border-box;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
 
-      .card-content {
-        padding: 12px 16px;
-      }
+    ha-card.interactive {
+      cursor: pointer;
+    }
 
-      .card-content.condensed {
-        padding: 4px 12px;
-      }
+    ha-card:focus-visible {
+      outline: 2px solid var(--primary-color);
+      outline-offset: 2px;
+    }
 
-      .card-content.vertical {
-        display: flex;
-        flex-direction: row;
-        align-items: stretch;
-        gap: 12px;
-      }
+    /* Color wash shown while the value sits in a warning range. */
+    .tint {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-color: transparent;
+      transition: background-color 0.4s ease;
+    }
 
-      .card-content.vertical.condensed {
-        gap: 8px;
-      }
+    .content {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+      padding: var(--lg-padding, 12px) var(--lg-padding, 16px);
+    }
 
-      .card-content.vertical .header-row {
-        writing-mode: vertical-lr;
-        text-orientation: mixed;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 8px;
-      }
+    .condensed .content {
+      gap: 2px;
+      padding: var(--lg-padding, 4px) var(--lg-padding, 12px);
+    }
 
-      .header-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 8px;
-        gap: 8px;
-      }
+    .fixed-height .content {
+      flex: 1;
+      min-height: 0;
+      justify-content: center;
+    }
 
-      .header-row.value-only-right {
-        justify-content: flex-end;
-      }
+    /* ---- Header ---- */
 
-      .header-row.value-only-left {
-        justify-content: flex-start;
-      }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      min-width: 0;
+    }
 
-      .card-content.condensed .header-row {
-        margin-bottom: 0;
-        gap: 6px;
-      }
+    .header.value-left {
+      justify-content: flex-start;
+    }
 
-      .card-content.condensed.name-hidden .header-row {
-        margin-bottom: 0;
-      }
+    .condensed .header {
+      gap: 6px;
+    }
 
+    .name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      color: var(--primary-text-color);
+      font-size: var(--ha-font-size-m, 14px);
+      font-weight: var(--ha-font-weight-medium, 500);
+      line-height: 20px;
+      transition: color 0.4s ease;
+    }
+
+    .condensed .name {
+      font-size: 13px;
+      line-height: 1.1;
+    }
+
+    /* ---- Value ---- */
+
+    .value-badge,
+    .value-box {
+      flex: none;
+      white-space: nowrap;
+      line-height: 1.2;
+      color: var(--primary-text-color);
+      font-variant-numeric: tabular-nums;
+      border: 1px solid var(--divider-color, rgba(127, 127, 127, 0.25));
+    }
+
+    .value-badge {
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 12px;
+      background: var(--card-background-color, var(--ha-card-background, rgba(127, 127, 127, 0.1)));
+    }
+
+    .value-box {
+      font-weight: var(--ha-font-weight-medium, 500);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+
+    .condensed .value-badge {
+      padding: 1px 6px;
+      border-radius: 10px;
+      line-height: 1.1;
+    }
+
+    .condensed .value-box {
+      padding: 1px 4px;
+    }
+
+    .unavailable.value-badge,
+    .unavailable.value-box {
+      color: var(--secondary-text-color);
+      font-style: italic;
+    }
+
+    .footer {
+      display: flex;
+      justify-content: center;
+    }
+
+    /* ---- Gauge ---- */
+
+    .gauge-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .condensed .gauge-row {
+      gap: 6px;
+    }
+
+    .gauge {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .gauge-svg {
+      display: block;
+      flex: none;
+      overflow: visible;
+    }
+
+    .gauge-svg.unavailable {
+      opacity: 0.4;
+    }
+
+    .tick-label {
+      font-family: var(--ha-card-header-font-family, inherit);
+      font-variant-numeric: tabular-nums;
+      user-select: none;
+    }
+
+    .animate .gauge-dial {
+      transition:
+        transform 0.6s cubic-bezier(0.4, 0, 0.2, 1),
+        fill 0.4s ease,
+        stroke 0.4s ease;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .animate .gauge-dial,
+      .tint,
       .name {
-        font-size: 14px;
-        font-weight: 500;
-        color: var(--primary-text-color);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        flex: 1;
-        min-width: 0;
-        transition: color 0.3s ease;
+        transition: none;
       }
+    }
 
-      .card-content.condensed .name {
-        font-size: 13px;
-        line-height: 1.1;
-      }
+    /* ---- Fixed-height cells: the gauge takes whatever the header leaves ---- */
 
-      .value-badge {
-        font-weight: 600;
-        white-space: nowrap;
-        padding: 4px 10px;
-        border-radius: 12px;
-        background: var(--card-background-color, var(--ha-card-background, rgba(127,127,127,0.1)));
-        border: 1px solid var(--divider-color, rgba(127,127,127,0.2));
-        flex-shrink: 0;
-      }
+    .fixed-height .gauge-row {
+      flex: 1;
+      min-height: 0;
+    }
 
-      .card-content.condensed .value-badge {
-        padding: 1px 6px;
-        border-radius: 10px;
-        line-height: 1.1;
-      }
+    .fixed-height .gauge {
+      align-self: stretch;
+      min-height: 0;
+      overflow: hidden;
+    }
 
-      .gauge-inline-row {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        direction: inherit;
-        width: 100%;
-      }
+    /* ---- Vertical orientation ---- */
 
-      .card-content.condensed .gauge-inline-row {
-        gap: 6px;
-      }
+    .vertical .content {
+      align-items: center;
+    }
 
-      .value-box {
-        font-weight: 500;
-        white-space: nowrap;
-        padding: 2px 6px;
-        border-radius: 4px;
-        border: 1px solid var(--divider-color, rgba(127,127,127,0.25));
-        background: transparent;
-        line-height: 1.2;
-        flex-shrink: 0;
-      }
+    .vertical .header {
+      flex-direction: column;
+      justify-content: center;
+      max-width: 100%;
+      gap: 6px;
+    }
 
-      .card-content.condensed .value-box {
-        padding: 1px 4px;
-      }
+    .vertical .name {
+      flex: none;
+      max-width: 100%;
+      text-align: center;
+    }
 
-      .gauge-container {
-        width: 100%;
-        line-height: 0;
-      }
+    .vertical .gauge-row {
+      justify-content: center;
+      max-width: 100%;
+    }
 
-      .gauge-inline-row .gauge-container {
-        width: auto;
-        flex: 1;
-        min-width: 0;
-      }
+    .vertical .gauge {
+      flex: none;
+    }
 
-      .card-content.vertical .gauge-inline-row {
-        flex: 1;
-        min-width: 0;
-      }
+    /* ---- Error state ---- */
 
-      .card-content.vertical .gauge-container {
-        flex: 1;
-        height: 250px;
-      }
+    ha-card.message {
+      flex-direction: row;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 12px;
+      padding: 12px 16px;
+      color: var(--error-color, #db4437);
+      font-weight: var(--ha-font-weight-medium, 500);
+    }
 
-      .gauge-svg {
-        overflow: visible;
-      }
+    ha-card.message svg {
+      flex: none;
+      width: 24px;
+      height: 24px;
+      fill: currentColor;
+    }
 
-      .gauge-svg .tick-label {
-        font-family: var(--ha-card-header-font-family, inherit);
-        user-select: none;
-      }
-
-      .value-badge.unavailable {
-        color: var(--secondary-text-color);
-        opacity: 0.7;
-        font-style: italic;
-      }
-
-      .value-box.unavailable {
-        color: var(--secondary-text-color);
-        opacity: 0.7;
-        font-style: italic;
-      }
-
-      .unavailable-gauge {
-        opacity: 0.4;
-      }
-
-      .warning {
-        padding: 16px;
-        color: var(--error-color, #db4437);
-        font-weight: 500;
-      }
-    `;
-  }
+    ha-card.message span {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+  `;
 }
 
-// Register the element
-customElements.define(CARD_TAG, LinearGaugeCard);
+if (!customElements.get(CARD_TAG)) {
+  customElements.define(CARD_TAG, LinearGaugeCard);
+}
 
-// Re-export editor so it can be lazy-loaded
-export { LinearGaugeCardEditor } from './editor';
+// Register with the card picker
+interface CustomCardEntry {
+  type: string;
+  name: string;
+  description: string;
+  preview: boolean;
+  documentationURL: string;
+  getEntitySuggestion?: (hass: HomeAssistant, entityId: string) => { config: LinearGaugeCardConfig } | null;
+}
+
+const customCardsWindow = window as unknown as { customCards?: CustomCardEntry[] };
+customCardsWindow.customCards = customCardsWindow.customCards || [];
+if (!customCardsWindow.customCards.some((card) => card.type === CARD_TAG)) {
+  customCardsWindow.customCards.push({
+    type: CARD_TAG,
+    name: CARD_NAME,
+    description: 'A customizable linear gauge with segments, ticks, dial, and history markers',
+    preview: true,
+    documentationURL: DOCS_URL,
+    getEntitySuggestion: (hass, entityId) =>
+      isNumericEntity(hass, entityId) ? { config: suggestConfig(hass, entityId) } : null,
+  });
+}

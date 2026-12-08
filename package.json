@@ -1,6 +1,6 @@
 {
   "name": "linear-gauge-card",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A customizable linear gauge card for Home Assistant",
   "main": "dist/linear-gauge-card.js",
   "scripts": {
@@ -26,6 +26,7 @@
     "lit": "^3.2.0"
   },
   "devDependencies": {
+    "@mdi/js": "^7.4.47",
     "@rollup/plugin-json": "^6.1.0",
     "@rollup/plugin-node-resolve": "^16.0.0",
     "@rollup/plugin-terser": "^0.4.4",

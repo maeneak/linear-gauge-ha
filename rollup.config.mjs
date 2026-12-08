@@ -9,6 +9,9 @@ export default {
     file: 'dist/linear-gauge-card.js',
     format: 'es',
     sourcemap: false,
+    // Home Assistant loads the card as a single resource, so the lazily
+    // imported editor is bundled into the same file.
+    inlineDynamicImports: true,
   },
   plugins: [
     resolve(),

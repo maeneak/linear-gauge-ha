@@ -1,632 +1,658 @@
-import { svg, TemplateResult, nothing } from 'lit';
+import { svg, nothing, TemplateResult } from 'lit';
+import { styleMap } from 'lit/directives/style-map.js';
+import { cssColor } from './colors';
 import {
-  LinearGaugeCardConfig,
-  SegmentConfig,
-  WarningConfig,
-  MajorTickConfig,
-  MinorTickConfig,
-  DialConfig,
-  HistoryConfig,
-  HistoryData,
-  DisplayConfig,
-} from './types';
-import {
-  DEFAULT_MAJOR_TICK,
-  DEFAULT_MINOR_TICK,
+  BAR_FILL_SEGMENT_OPACITY,
   DEFAULT_DIAL,
-  DEFAULT_HISTORY,
   DEFAULT_DISPLAY,
-  GAUGE_TRACK_HEIGHT,
-  SVG_H_VIEWBOX_WIDTH,
+  DEFAULT_HISTORY,
+  DEFAULT_MAJOR_TICK,
+  DEFAULT_MAX,
+  DEFAULT_MIN,
+  DEFAULT_MINOR_TICK,
+  REFERENCE_LENGTH,
+  TRACK_THICKNESS,
+  TRACK_THICKNESS_CONDENSED,
 } from './const';
+import { HistoryData, LinearGaugeCardConfig, SegmentConfig } from './types';
+import { clamp, decimalsOf, niceStep, toNumber, withDefaults } from './utils';
 
-function resolveEndRadius(display: DisplayConfig): number {
-  const d = { ...DEFAULT_DISPLAY, ...display };
-  if (d.roundedEnds === false) {
-    return 0;
-  }
+// Average glyph width of a tick label, in em. Only used to reserve space.
+const LABEL_CHAR_WIDTH = 0.58;
+// Closest two major / minor ticks may sit before the scale is thinned out.
+const MIN_MAJOR_SPACING = 3;
+const MIN_MINOR_SPACING = 1.75;
+const LABEL_SKIPS = [1, 2, 5, 10, 20, 50, 100];
+const HISTORY_MARKER_SIZE = 3;
+const MAX_HISTORY_DOTS = 50;
 
-  const configuredRadius = d.endRadius ?? d.borderRadius;
-  if (!Number.isFinite(configuredRadius)) {
-    return 0;
-  }
+// ---- Layout ----
 
-  return Math.max(0, configuredRadius);
-}
-
-// ---- Layout helpers ----
-
+/**
+ * Gauge geometry in drawing units. The gauge is described along two axes so
+ * both orientations share one renderer:
+ *  - the *axis* runs along the track (x when horizontal, y when vertical);
+ *  - the *cross* axis runs across it, measured from the track's free edge
+ *    (top / right) towards the scale (bottom / left).
+ */
 export interface GaugeLayout {
-  orientation: 'horizontal' | 'vertical';
-  trackX: number;
-  trackY: number;
-  trackWidth: number;
-  trackHeight: number;
-  svgWidth: number;
-  svgHeight: number;
+  vertical: boolean;
+  condensed: boolean;
   min: number;
   max: number;
+  /** viewBox size */
+  width: number;
+  height: number;
+  /** Track start and length along the axis */
+  axisStart: number;
+  length: number;
+  /** Coordinate of the track's free edge on the cross axis */
+  crossStart: number;
+  thickness: number;
+  radius: number;
+  /** Scale */
+  majorStep: number;
+  majorCount: number;
+  majorSize: number;
+  minorCount: number;
+  minorSize: number;
+  tickGap: number;
+  labels: boolean;
+  labelFontSize: number;
+  labelSkip: number;
+  labelDecimals: number;
 }
 
-export function computeLayout(config: LinearGaugeCardConfig): GaugeLayout {
-  const orientation = config.orientation ?? 'horizontal';
+function resolveRange(config: LinearGaugeCardConfig): { min: number; max: number } {
+  const min = toNumber(config.min, DEFAULT_MIN);
+  const max = toNumber(config.max, DEFAULT_MAX);
+  return { min, max: max > min ? max : min };
+}
+
+function resolveEndRadius(config: LinearGaugeCardConfig): number {
+  const display = config.display ?? {};
+  if (display.roundedEnds === false) return 0;
+  const radius = toNumber(display.endRadius ?? display.borderRadius, DEFAULT_DISPLAY.endRadius);
+  return Math.max(0, radius);
+}
+
+/**
+ * Major tick spacing. An explicit interval is honoured unless it would pack
+ * the ticks into a solid band, in which case a readable one is derived.
+ */
+function resolveMajorStep(interval: unknown, range: number, length: number): number {
+  if (!(range > 0)) return 0;
+  if (interval !== undefined && interval !== null && interval !== '') {
+    const explicit = Number(interval);
+    if (!(explicit > 0)) return 0; // 0 hides the scale
+    if (range / explicit <= length / MIN_MAJOR_SPACING) return explicit;
+  }
+  return niceStep(range);
+}
+
+export function formatTick(value: number, decimals: number): string {
+  const rounded = Number(value.toFixed(Math.min(decimals + 2, 8)));
+  return Number.isInteger(rounded) ? rounded.toString() : rounded.toFixed(Math.max(1, decimals));
+}
+
+function dialAxisExtent(style: string, size: number): number {
+  switch (style) {
+    case 'needle':
+      return Math.max(4, size + 1);
+    case 'triangle':
+    case 'dot':
+      return size;
+    case 'line':
+      return size / 2;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * @param axisLength space available along the gauge axis, in drawing units
+ */
+export function computeLayout(
+  config: LinearGaugeCardConfig,
+  axisLength: number = REFERENCE_LENGTH,
+): GaugeLayout {
+  const vertical = config.orientation === 'vertical';
   const condensed = config.condensed === true;
-  const min = config.min ?? 0;
-  const max = config.max ?? 100;
+  const { min, max } = resolveRange(config);
+  const range = max - min;
 
-  const major = { ...DEFAULT_MAJOR_TICK, ...config.ticks?.major };
-  const dial = { ...DEFAULT_DIAL, ...config.dial };
-  const showLabels = major.labels;
-  const labelSpace = showLabels ? major.labelFontSize + 6 : 0;
-  const tickSpace = Math.max(major.size, (config.ticks?.minor ? { ...DEFAULT_MINOR_TICK, ...config.ticks.minor }.size : 0));
+  const major = withDefaults(DEFAULT_MAJOR_TICK, config.ticks?.major);
+  const minor = withDefaults(DEFAULT_MINOR_TICK, config.ticks?.minor);
+  const dial = withDefaults(DEFAULT_DIAL, config.dial);
+  const history = withDefaults(DEFAULT_HISTORY, config.history);
 
-  if (orientation === 'horizontal') {
-    const padding = condensed ? 4 : 8;
-    const topPadding = condensed ? 0 : tickSpace + labelSpace + 4;
-    const bottomTickSpace = condensed ? 6 : tickSpace;
-    const bottomLabelSpace = condensed ? (showLabels ? 12 : 0) : labelSpace;
-    const svgWidth = SVG_H_VIEWBOX_WIDTH;
-    const trackHeight = condensed ? 8 : GAUGE_TRACK_HEIGHT;
-    const trackY = topPadding;
-    const trackX = padding;
-    const trackWidth = svgWidth - padding * 2;
-    const bottomPadding = condensed ? 1 : 8;
-    const defaultBottomExtent = trackHeight + bottomTickSpace + bottomLabelSpace + bottomPadding;
+  const thickness = clamp(
+    toNumber(config.display?.thickness, condensed ? TRACK_THICKNESS_CONDENSED : TRACK_THICKNESS),
+    2,
+    80,
+  );
+  const tickGap = condensed ? 1 : 2;
+  const majorSize = condensed ? 6 : Math.max(0, toNumber(major.size, DEFAULT_MAJOR_TICK.size));
+  const minorSize = condensed ? 4 : Math.max(0, toNumber(minor.size, DEFAULT_MINOR_TICK.size));
+  const labelFontSize = condensed
+    ? 9
+    : Math.max(4, toNumber(major.labelFontSize, DEFAULT_MAJOR_TICK.labelFontSize));
+  const dialSize = Math.max(0, toNumber(dial.size, DEFAULT_DIAL.size));
+  const dialLength = Math.max(1, toNumber(dial.length, DEFAULT_DIAL.length));
+  const minPad = condensed ? 4 : 8;
 
-    let dialBottomExtent = trackHeight;
-    if (dial.style === 'line' || dial.style === 'needle') {
-      dialBottomExtent = Math.max(1, dial.length ?? trackHeight) + 2;
-    } else if (dial.style === 'triangle') {
-      const sz = dial.size ?? 6;
-      dialBottomExtent = trackHeight + 2 + sz * 1.5 + 2;
+  // -- Scale
+  const majorStep = resolveMajorStep(
+    config.ticks?.major?.interval,
+    range,
+    Math.max(10, axisLength - minPad * 2),
+  );
+  const majorCount = majorStep > 0 ? Math.floor(range / majorStep + 1e-6) : 0;
+  const labelDecimals = majorStep > 0 ? Math.max(decimalsOf(majorStep), decimalsOf(min)) : 0;
+  const labels = majorStep > 0 && major.labels !== false;
+  const suffixLength = String(major.labelSuffix ?? '').length;
+
+  let widestLabel = 0;
+  let endLabel = 0;
+  if (labels) {
+    for (let i = 0; i <= majorCount; i++) {
+      const chars = formatTick(min + i * majorStep, labelDecimals).length + suffixLength;
+      widestLabel = Math.max(widestLabel, chars);
+      if (i === 0 || i === majorCount) endLabel = Math.max(endLabel, chars);
     }
-
-    const contentBottomExtent = Math.max(defaultBottomExtent, dialBottomExtent);
-    const svgHeight = trackY + contentBottomExtent;
-    return { orientation, trackX, trackY, trackWidth, trackHeight, svgWidth, svgHeight, min, max };
-  } else {
-    const padding = 8;
-    const svgHeight = 300;
-    const trackWidth = GAUGE_TRACK_HEIGHT;
-    const trackX = GAUGE_TRACK_HEIGHT + labelSpace + tickSpace + 4;
-    const trackY = padding;
-    const trackHeight = svgHeight - padding * 2;
-    const svgWidth = trackX + trackWidth + tickSpace + labelSpace + 16;
-    return { orientation, trackX, trackY, trackWidth, trackHeight, svgWidth, svgHeight, min, max };
   }
+  const labelWidth = (chars: number) => chars * LABEL_CHAR_WIDTH * labelFontSize;
+
+  // -- Along the axis: leave room for end labels and the indicator
+  const endLabelExtent = labels ? (vertical ? labelFontSize : labelWidth(endLabel)) / 2 + 1 : 0;
+  const pad = Math.min(
+    Math.max(minPad, endLabelExtent, dialAxisExtent(dial.style, dialSize) + 1),
+    axisLength / 4,
+  );
+  const length = Math.max(1, axisLength - pad * 2);
+
+  // -- Thin out what does not fit
+  const spacing = majorStep > 0 ? (majorStep / range) * length : 0;
+  let labelSkip = 1;
+  if (labels && spacing > 0) {
+    const needed = (vertical ? labelFontSize + 2 : labelWidth(widestLabel) + 4) / spacing;
+    labelSkip = LABEL_SKIPS.find((skip) => skip >= needed) ?? Math.ceil(needed);
+  }
+
+  let minorCount = 0;
+  const requestedMinor = majorStep > 0 ? Math.max(0, Math.floor(toNumber(minor.count, 0))) : 0;
+  if (requestedMinor > 0 && minorSize > 0) {
+    // Fall back to a coarser subdivision that still lands on round values.
+    for (let divisions = requestedMinor + 1; divisions >= 2; divisions--) {
+      if ((requestedMinor + 1) % divisions === 0 && spacing / divisions >= MIN_MINOR_SPACING) {
+        minorCount = divisions - 1;
+        break;
+      }
+    }
+  }
+
+  // -- Across the axis
+  const tickLength = majorStep > 0 ? Math.max(majorSize, minorCount > 0 ? minorSize : 0) : 0;
+  let scaleExtent = tickLength > 0 ? tickGap + tickLength : 0;
+  if (labels) {
+    scaleExtent += vertical ? 3 + labelWidth(widestLabel) + 1 : labelFontSize + 3;
+  } else if (scaleExtent > 0) {
+    scaleExtent += 1;
+  }
+
+  let free = 1;
+  let dialExtent = 0;
+  switch (dial.style) {
+    case 'needle':
+      free = 2;
+      dialExtent = dialLength + dialSize / 2 + 1;
+      break;
+    case 'line':
+      free = Math.max(free, dialSize / 2 + 0.5);
+      dialExtent = dialLength + dialSize / 2 + 1;
+      break;
+    case 'dot':
+      free = Math.max(free, dialSize - thickness / 2 + 1);
+      dialExtent = thickness / 2 + dialSize + 1;
+      break;
+    case 'triangle':
+      if (vertical) free = Math.max(free, 2 + dialSize * 1.5 + 1);
+      else dialExtent = thickness + 2 + dialSize * 1.5 + 1;
+      break;
+  }
+  if (history.enabled && history.mode !== 'dots') {
+    free = Math.max(free, 2 + HISTORY_MARKER_SIZE * 1.8 + 1);
+  }
+  if (history.enabled && (history.mode === 'dots' || history.mode === 'both')) {
+    const dotSize = Math.max(0, toNumber(history.dotSize, DEFAULT_HISTORY.dotSize));
+    free = Math.max(free, dotSize - thickness / 2 + 1);
+  }
+
+  const cross = free + Math.max(thickness + scaleExtent, dialExtent);
+
+  return {
+    vertical,
+    condensed,
+    min,
+    max,
+    width: vertical ? cross : axisLength,
+    height: vertical ? axisLength : cross,
+    axisStart: pad,
+    length,
+    crossStart: vertical ? cross - free : free,
+    thickness,
+    radius: resolveEndRadius(config),
+    majorStep,
+    majorCount,
+    majorSize,
+    minorCount,
+    minorSize,
+    tickGap,
+    labels,
+    labelFontSize,
+    labelSkip,
+    labelDecimals,
+  };
 }
 
-/** Maps a data value to a pixel position along the gauge axis. */
+/** Size of the gauge across its axis, in drawing units (independent of its length). */
+export function crossSize(config: LinearGaugeCardConfig): number {
+  const layout = computeLayout(config);
+  return layout.vertical ? layout.width : layout.height;
+}
+
+// ---- Geometry helpers ----
+
+/** Maps a data value to a position along the gauge axis. */
 export function valueToPos(value: number, layout: GaugeLayout): number {
-  const ratio = Math.max(0, Math.min(1, (value - layout.min) / (layout.max - layout.min)));
-  if (layout.orientation === 'horizontal') {
-    return layout.trackX + ratio * layout.trackWidth;
-  } else {
-    // Vertical: value increases upward, SVG y increases downward
-    return layout.trackY + layout.trackHeight - ratio * layout.trackHeight;
-  }
+  const range = layout.max - layout.min;
+  const ratio = range > 0 ? clamp((value - layout.min) / range, 0, 1) : 0;
+  return layout.vertical
+    ? layout.axisStart + (1 - ratio) * layout.length
+    : layout.axisStart + ratio * layout.length;
 }
 
-// ---- Track background ----
+/** Converts (axis, cross) to SVG (x, y). */
+function pt(layout: GaugeLayout, axis: number, cross: number): [number, number] {
+  return layout.vertical ? [layout.crossStart - cross, axis] : [axis, layout.crossStart + cross];
+}
 
-export function renderTrack(layout: GaugeLayout, display: DisplayConfig): TemplateResult {
-  const d = { ...DEFAULT_DISPLAY, ...display };
-  const endRadius = resolveEndRadius(d);
+function points(layout: GaugeLayout, coords: [number, number][]): string {
+  return coords.map(([axis, cross]) => pt(layout, axis, cross).join(',')).join(' ');
+}
+
+function box(layout: GaugeLayout, axis0: number, axis1: number, cross0: number, cross1: number) {
+  const [x0, y0] = pt(layout, axis0, cross0);
+  const [x1, y1] = pt(layout, axis1, cross1);
+  return {
+    x: Math.min(x0, x1),
+    y: Math.min(y0, y1),
+    width: Math.abs(x1 - x0),
+    height: Math.abs(y1 - y0),
+  };
+}
+
+function trackBox(layout: GaugeLayout) {
+  return box(layout, layout.axisStart, layout.axisStart + layout.length, 0, layout.thickness);
+}
+
+function rangeBox(layout: GaugeLayout, from: number, to: number) {
+  const start = valueToPos(Math.max(from, layout.min), layout);
+  const end = valueToPos(Math.min(to, layout.max), layout);
+  return box(layout, start, end, 0, layout.thickness);
+}
+
+// ---- Track, segments, warnings ----
+
+function renderTrack(config: LinearGaugeCardConfig, layout: GaugeLayout): TemplateResult {
+  const display = withDefaults(DEFAULT_DISPLAY, config.display);
+  const b = trackBox(layout);
   return svg`
     <rect
-      x="${layout.trackX}"
-      y="${layout.trackY}"
-      width="${layout.orientation === 'horizontal' ? layout.trackWidth : layout.trackHeight}"
-      height="${layout.orientation === 'horizontal' ? layout.trackHeight : layout.trackWidth}"
-      rx="${endRadius}"
-      ry="${endRadius}"
-      fill="${d.trackColor}"
       class="gauge-track"
+      x=${b.x} y=${b.y} width=${b.width} height=${b.height}
+      rx=${layout.radius} ry=${layout.radius}
+      fill=${cssColor(display.trackColor)}
     />
   `;
 }
 
-// ---- Colored segments ----
+function segmentOpacity(config: LinearGaugeCardConfig): number {
+  const configured = config.display?.segmentOpacity;
+  if (configured !== undefined && configured !== null) {
+    return clamp(toNumber(configured, 1), 0, 1);
+  }
+  const style = config.dial?.style ?? DEFAULT_DIAL.style;
+  return style === 'bar-fill' ? BAR_FILL_SEGMENT_OPACITY : 1;
+}
 
-export function renderSegments(
-  segments: SegmentConfig[],
+function renderSegments(
+  config: LinearGaugeCardConfig,
   layout: GaugeLayout,
-  display: DisplayConfig,
-  instanceId: string,
-): TemplateResult {
-  if (!segments || segments.length === 0) return svg``;
-  const d = { ...DEFAULT_DISPLAY, ...display };
-  const endRadius = resolveEndRadius(d);
-  const clipId = `${instanceId}-seg-clip`;
-  const useGradient = d.segmentFill === 'gradient';
+  id: string,
+): TemplateResult | typeof nothing {
+  const segments = config.segments ?? [];
+  if (segments.length === 0) return nothing;
 
-  const gradientDefs: TemplateResult[] = [];
-  const segRects = segments.map((seg, idx) => {
-    const start = valueToPos(Math.max(seg.from, layout.min), layout);
-    const end = valueToPos(Math.min(seg.to, layout.max), layout);
-    const nextSegColor = segments[idx + 1]?.color ?? seg.color;
+  const gradient = config.display?.segmentFill === 'gradient';
+  const defs: TemplateResult[] = [];
 
-    if (layout.orientation === 'horizontal') {
-      const x = Math.min(start, end);
-      const w = Math.abs(end - start);
-      if (!useGradient) {
-        return svg`<rect x="${x}" y="${layout.trackY}" width="${w}" height="${layout.trackHeight}" fill="${seg.color}" />`;
-      }
-      const gradientId = `${instanceId}-seg-grad-h-${idx}`;
-      gradientDefs.push(svg`
-        <linearGradient id="${gradientId}" x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="${seg.color}" />
-          <stop offset="100%" stop-color="${nextSegColor}" />
+  const rects = segments.map((segment, idx) => {
+    const b = rangeBox(layout, toNumber(segment.from, layout.min), toNumber(segment.to, layout.max));
+    const color = cssColor(segment.color);
+    let fill = color;
+    if (gradient) {
+      const gradientId = `${id}-seg-${idx}`;
+      const next = cssColor(segments[idx + 1]?.color ?? segment.color);
+      defs.push(svg`
+        <linearGradient
+          id=${gradientId}
+          x1="0" y1=${layout.vertical ? 1 : 0} x2=${layout.vertical ? 0 : 1} y2="0"
+        >
+          <stop offset="0" stop-color=${color} />
+          <stop offset="1" stop-color=${next} />
         </linearGradient>
       `);
-      return svg`<rect x="${x}" y="${layout.trackY}" width="${w}" height="${layout.trackHeight}" fill="url(#${gradientId})" />`;
-    } else {
-      const y = Math.min(start, end);
-      const h = Math.abs(end - start);
-      if (!useGradient) {
-        return svg`<rect x="${layout.trackX}" y="${y}" width="${layout.trackWidth}" height="${h}" fill="${seg.color}" />`;
-      }
-      const gradientId = `${instanceId}-seg-grad-v-${idx}`;
-      gradientDefs.push(svg`
-        <linearGradient id="${gradientId}" x1="0%" y1="100%" x2="0%" y2="0%">
-          <stop offset="0%" stop-color="${seg.color}" />
-          <stop offset="100%" stop-color="${nextSegColor}" />
-        </linearGradient>
-      `);
-      return svg`<rect x="${layout.trackX}" y="${y}" width="${layout.trackWidth}" height="${h}" fill="url(#${gradientId})" />`;
+      fill = `url(#${gradientId})`;
     }
+    return svg`<rect x=${b.x} y=${b.y} width=${b.width} height=${b.height} fill=${fill} />`;
   });
 
   return svg`
-    <defs>
-      ${gradientDefs}
-      <clipPath id="${clipId}">
-        <rect
-          x="${layout.trackX}"
-          y="${layout.trackY}"
-          width="${layout.orientation === 'horizontal' ? layout.trackWidth : layout.trackWidth}"
-          height="${layout.orientation === 'horizontal' ? layout.trackHeight : layout.trackHeight}"
-          rx="${endRadius}"
-          ry="${endRadius}"
-        />
-      </clipPath>
-    </defs>
-    <g clip-path="url(#${clipId})">
-      ${segRects}
+    ${defs.length ? svg`<defs>${defs}</defs>` : nothing}
+    <g class="gauge-segments" clip-path="url(#${id}-clip)" opacity=${segmentOpacity(config)}>
+      ${rects}
     </g>
   `;
 }
 
-// ---- Warning ranges ----
-
-export function renderWarnings(
-  warnings: WarningConfig[],
+function renderWarnings(
+  config: LinearGaugeCardConfig,
   layout: GaugeLayout,
-  display: DisplayConfig,
-  instanceId: string,
-): TemplateResult {
-  if (!warnings || warnings.length === 0) return svg``;
-  const d = { ...DEFAULT_DISPLAY, ...display };
-  const endRadius = resolveEndRadius(d);
-  const clipId = `${instanceId}-warn-clip`;
+  id: string,
+): TemplateResult | typeof nothing {
+  const warnings = config.warnings ?? [];
+  if (warnings.length === 0) return nothing;
 
   const patterns: TemplateResult[] = [];
-  const warnRects = warnings.map((warn, i) => {
-    const start = valueToPos(Math.max(warn.from, layout.min), layout);
-    const end = valueToPos(Math.min(warn.to, layout.max), layout);
-    const warnStyle = warn.style ?? 'fill';
-    const patternId = `${instanceId}-hatch-${i}`;
+  const rects = warnings.map((warning, idx) => {
+    const b = rangeBox(layout, toNumber(warning.from, layout.min), toNumber(warning.to, layout.max));
+    const color = cssColor(warning.color, 'var(--error-color)');
+    const style = warning.style ?? 'fill';
 
-    let fill = warn.color;
-    let stroke = 'none';
-    let strokeWidth = 0;
-    let fillOpacity = 0.3;
-
-    if (warnStyle === 'hatch') {
+    if (style === 'hatch') {
+      const patternId = `${id}-hatch-${idx}`;
       patterns.push(svg`
-        <pattern id="${patternId}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-          <line x1="0" y1="0" x2="0" y2="6" stroke="${warn.color}" stroke-width="2" />
+        <pattern id=${patternId} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="6" stroke=${color} stroke-width="2" />
         </pattern>
       `);
-      fill = `url(#${patternId})`;
-      fillOpacity = 1;
-    } else if (warnStyle === 'border') {
-      fill = 'none';
-      stroke = warn.color;
-      strokeWidth = 1.5;
-      fillOpacity = 1;
+      return svg`<rect x=${b.x} y=${b.y} width=${b.width} height=${b.height} fill="url(#${patternId})" />`;
     }
-
-    if (layout.orientation === 'horizontal') {
-      const x = Math.min(start, end);
-      const w = Math.abs(end - start);
-      return svg`<rect x="${x}" y="${layout.trackY}" width="${w}" height="${layout.trackHeight}"
-        fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${strokeWidth}" />`;
-    } else {
-      const y = Math.min(start, end);
-      const h = Math.abs(end - start);
-      return svg`<rect x="${layout.trackX}" y="${y}" width="${layout.trackWidth}" height="${h}"
-        fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${strokeWidth}" />`;
+    if (style === 'border') {
+      return svg`<rect x=${b.x} y=${b.y} width=${b.width} height=${b.height}
+        fill="none" stroke=${color} stroke-width="1.5" />`;
     }
+    return svg`<rect x=${b.x} y=${b.y} width=${b.width} height=${b.height} fill=${color} fill-opacity="0.3" />`;
   });
 
   return svg`
-    <defs>
-      ${patterns}
-      <clipPath id="${clipId}">
-        <rect
-          x="${layout.trackX}" y="${layout.trackY}"
-          width="${layout.orientation === 'horizontal' ? layout.trackWidth : layout.trackWidth}"
-          height="${layout.orientation === 'horizontal' ? layout.trackHeight : layout.trackHeight}"
-          rx="${endRadius}" ry="${endRadius}"
-        />
-      </clipPath>
-    </defs>
-    <g clip-path="url(#${clipId})">
-      ${warnRects}
-    </g>
+    ${patterns.length ? svg`<defs>${patterns}</defs>` : nothing}
+    <g class="gauge-warnings" clip-path="url(#${id}-clip)">${rects}</g>
   `;
 }
 
-// ---- Major ticks and labels ----
+// ---- Scale ----
 
-export function renderMajorTicks(
-  config: LinearGaugeCardConfig,
-  layout: GaugeLayout,
-): TemplateResult {
-  const t = { ...DEFAULT_MAJOR_TICK, ...config.ticks?.major };
-  if (t.interval <= 0) return svg``;
+function renderTicks(config: LinearGaugeCardConfig, layout: GaugeLayout): TemplateResult | typeof nothing {
+  if (layout.majorStep <= 0) return nothing;
 
-  const condensed = config.condensed === true;
-  const tickSize = condensed ? 6 : t.size;
-  const labelFontSize = condensed ? 9 : t.labelFontSize;
-  const gap = condensed ? 1 : 2;
+  const major = withDefaults(DEFAULT_MAJOR_TICK, config.ticks?.major);
+  const minor = withDefaults(DEFAULT_MINOR_TICK, config.ticks?.minor);
+  const { min, max, majorStep, majorCount, thickness, tickGap } = layout;
+  const tickStart = thickness + tickGap;
+  const epsilon = (max - min) * 1e-9;
 
-  const ticks: TemplateResult[] = [];
-  const { min, max } = layout;
+  const majorColor = cssColor(major.color);
+  const minorColor = cssColor(minor.color);
+  const labelColor = cssColor(major.labelColor);
+  const suffix = String(major.labelSuffix ?? '');
 
-  for (let v = min; v <= max + 0.0001; v += t.interval) {
-    const pos = valueToPos(v, layout);
+  const majorTicks: TemplateResult[] = [];
+  const minorTicks: TemplateResult[] = [];
+  const tickLabels: TemplateResult[] = [];
 
-    if (layout.orientation === 'horizontal') {
-      // Ticks below the track
-      const y1 = layout.trackY + layout.trackHeight + gap;
-      const y2 = y1 + tickSize;
-      ticks.push(svg`
-        <line x1="${pos}" y1="${y1}" x2="${pos}" y2="${y2}"
-          stroke="${t.color}" stroke-width="${t.width}" />
-      `);
+  for (let i = 0; i <= majorCount; i++) {
+    const value = min + i * majorStep;
+    const pos = valueToPos(value, layout);
 
-      if (t.labels) {
-        const label = Number.isInteger(v) ? v.toString() : v.toFixed(1);
-        ticks.push(svg`
-          <text x="${pos}" y="${y2 + labelFontSize}" text-anchor="middle"
-            font-size="${labelFontSize}" fill="${t.labelColor}" class="tick-label">
-            ${label}${t.labelSuffix}
-          </text>
-        `);
-      }
-    } else {
-      // Ticks to the left of the track
-      const x1 = layout.trackX - 2;
-      const x2 = x1 - t.size;
-      ticks.push(svg`
-        <line x1="${x1}" y1="${pos}" x2="${x2}" y2="${pos}"
-          stroke="${t.color}" stroke-width="${t.width}" />
-      `);
-
-      if (t.labels) {
-        const label = Number.isInteger(v) ? v.toString() : v.toFixed(1);
-        ticks.push(svg`
-          <text x="${x2 - 3}" y="${pos + t.labelFontSize / 3}" text-anchor="end"
-            font-size="${t.labelFontSize}" fill="${t.labelColor}" class="tick-label">
-            ${label}${t.labelSuffix}
-          </text>
-        `);
-      }
+    if (layout.majorSize > 0) {
+      const [x1, y1] = pt(layout, pos, tickStart);
+      const [x2, y2] = pt(layout, pos, tickStart + layout.majorSize);
+      majorTicks.push(svg`<line x1=${x1} y1=${y1} x2=${x2} y2=${y2} />`);
     }
-  }
 
-  return svg`<g class="major-ticks">${ticks}</g>`;
-}
-
-// ---- Minor ticks ----
-
-export function renderMinorTicks(
-  config: LinearGaugeCardConfig,
-  layout: GaugeLayout,
-): TemplateResult {
-  const major = { ...DEFAULT_MAJOR_TICK, ...config.ticks?.major };
-  const minor = { ...DEFAULT_MINOR_TICK, ...config.ticks?.minor };
-  if (minor.count <= 0 || major.interval <= 0) return svg``;
-
-  const condensed = config.condensed === true;
-  const minorSize = condensed ? 4 : minor.size;
-  const gap = condensed ? 1 : 2;
-
-  const ticks: TemplateResult[] = [];
-  const { min, max } = layout;
-  const step = major.interval / (minor.count + 1);
-
-  for (let majorVal = min; majorVal < max + 0.0001; majorVal += major.interval) {
-    for (let i = 1; i <= minor.count; i++) {
-      const v = majorVal + step * i;
-      if (v > max + 0.0001) break;
-      const pos = valueToPos(v, layout);
-
-      if (layout.orientation === 'horizontal') {
-        const y1 = layout.trackY + layout.trackHeight + gap;
-        const y2 = y1 + minorSize;
-        ticks.push(svg`
-          <line x1="${pos}" y1="${y1}" x2="${pos}" y2="${y2}"
-            stroke="${minor.color}" stroke-width="${minor.width}" />
-        `);
+    if (layout.labels && i % layout.labelSkip === 0) {
+      const text = `${formatTick(value, layout.labelDecimals)}${suffix}`;
+      const labelStart = tickStart + layout.majorSize;
+      if (layout.vertical) {
+        const [x, y] = pt(layout, pos, labelStart + 3);
+        tickLabels.push(
+          svg`<text class="tick-label" x=${x} y=${y} dy="0.35em" text-anchor="end">${text}</text>`,
+        );
       } else {
-        const x1 = layout.trackX - 2;
-        const x2 = x1 - minor.size;
-        ticks.push(svg`
-          <line x1="${x1}" y1="${pos}" x2="${x2}" y2="${pos}"
-            stroke="${minor.color}" stroke-width="${minor.width}" />
-        `);
+        const [x, y] = pt(layout, pos, labelStart + layout.labelFontSize);
+        tickLabels.push(svg`<text class="tick-label" x=${x} y=${y} text-anchor="middle">${text}</text>`);
       }
+    }
+
+    for (let k = 1; k <= layout.minorCount; k++) {
+      const minorValue = value + (majorStep * k) / (layout.minorCount + 1);
+      if (minorValue > max + epsilon) break;
+      const minorPos = valueToPos(minorValue, layout);
+      const [x1, y1] = pt(layout, minorPos, tickStart);
+      const [x2, y2] = pt(layout, minorPos, tickStart + layout.minorSize);
+      minorTicks.push(svg`<line x1=${x1} y1=${y1} x2=${x2} y2=${y2} />`);
     }
   }
 
-  return svg`<g class="minor-ticks">${ticks}</g>`;
+  return svg`
+    <g class="major-ticks" stroke=${majorColor} stroke-width=${toNumber(major.width, DEFAULT_MAJOR_TICK.width)}>
+      ${majorTicks}
+    </g>
+    <g class="minor-ticks" stroke=${minorColor} stroke-width=${toNumber(minor.width, DEFAULT_MINOR_TICK.width)}>
+      ${minorTicks}
+    </g>
+    <g class="tick-labels" fill=${labelColor} font-size=${layout.labelFontSize}>${tickLabels}</g>
+  `;
 }
 
-// ---- Dial / indicator ----
+// ---- Indicator ----
 
-function getSegmentColor(value: number, segments: SegmentConfig[], fallback: string): string {
-  for (const seg of segments) {
-    if (value >= seg.from && value <= seg.to) return seg.color;
-  }
-  return fallback;
+function segmentColorAt(value: number, segments: SegmentConfig[]): string | undefined {
+  return segments.find((segment) => value >= segment.from && value <= segment.to)?.color;
 }
 
-function resolveDialStartValue(config: LinearGaugeCardConfig, layout: GaugeLayout): number {
-  if (!config.start_at_zero) {
-    return layout.min;
-  }
-
-  // Start from zero only when zero sits within the gauge domain.
-  if (layout.min <= 0 && layout.max >= 0) {
-    return 0;
-  }
-
-  return layout.min;
+export function resolveDialColor(value: number, config: LinearGaugeCardConfig): string {
+  const color = config.dial?.color ?? DEFAULT_DIAL.color;
+  if (color !== 'segment') return cssColor(color);
+  return cssColor(segmentColorAt(value, config.segments ?? []), 'var(--primary-color)');
 }
 
-export function renderDial(
+function barStartValue(config: LinearGaugeCardConfig, layout: GaugeLayout): number {
+  // Fill from zero only when zero sits inside the gauge range.
+  return config.start_at_zero && layout.min <= 0 && layout.max >= 0 ? 0 : layout.min;
+}
+
+function renderBar(
   value: number,
   config: LinearGaugeCardConfig,
   layout: GaugeLayout,
-  instanceId: string,
+  id: string,
 ): TemplateResult {
-  const dial = { ...DEFAULT_DIAL, ...config.dial };
-  const display = { ...DEFAULT_DISPLAY, ...config.display };
-  const endRadius = resolveEndRadius(display);
+  const start = valueToPos(barStartValue(config, layout), layout);
+  const end = valueToPos(value, layout);
+  const offset = Math.min(start, end);
+  const size = Math.abs(end - start);
+  const color = resolveDialColor(value, config);
+
+  // A unit-sized rect moved with a CSS transform, so value changes animate.
+  const unit = layout.vertical
+    ? { x: layout.crossStart - layout.thickness, y: 0, width: layout.thickness, height: 1 }
+    : { x: 0, y: layout.crossStart, width: 1, height: layout.thickness };
+  const transform = layout.vertical
+    ? `translate(0px, ${offset}px) scaleY(${size})`
+    : `translate(${offset}px, 0px) scaleX(${size})`;
+
+  return svg`
+    <g clip-path="url(#${id}-clip)">
+      <rect
+        class="gauge-dial gauge-dial-bar"
+        x=${unit.x} y=${unit.y} width=${unit.width} height=${unit.height}
+        style=${styleMap({ transform, fill: color })}
+      />
+    </g>
+  `;
+}
+
+function renderIndicator(
+  value: number,
+  config: LinearGaugeCardConfig,
+  layout: GaugeLayout,
+): TemplateResult | typeof nothing {
+  const dial = withDefaults(DEFAULT_DIAL, config.dial);
+  const size = Math.max(0, toNumber(dial.size, DEFAULT_DIAL.size));
+  const length = Math.max(1, toNumber(dial.length, DEFAULT_DIAL.length));
+  const color = resolveDialColor(value, config);
+  const { thickness } = layout;
+
+  // Shapes are drawn at axis position 0 and moved into place by the group transform.
+  let shape: TemplateResult;
+  switch (dial.style) {
+    case 'needle': {
+      const halfWidth = Math.max(4, size + 1);
+      const depth = Math.min(thickness - 1, Math.max(5, size + 3));
+      const [x1, y1] = pt(layout, 0, 0);
+      const [x2, y2] = pt(layout, 0, length);
+      shape = svg`
+        <line class="gauge-dial-needle" x1=${x1} y1=${y1} x2=${x2} y2=${y2}
+          stroke-width=${size} stroke-linecap="round" />
+        <polygon points=${points(layout, [[-halfWidth, -1], [halfWidth, -1], [0, depth]])} stroke="none" />
+      `;
+      break;
+    }
+    case 'line': {
+      const [x1, y1] = pt(layout, 0, 0);
+      const [x2, y2] = pt(layout, 0, length);
+      shape = svg`<line class="gauge-dial-line" x1=${x1} y1=${y1} x2=${x2} y2=${y2}
+        stroke-width=${size} stroke-linecap="round" />`;
+      break;
+    }
+    case 'triangle': {
+      // Below the track when horizontal, on the free (right) side when vertical.
+      const tip = layout.vertical ? -2 : thickness + 2;
+      const base = layout.vertical ? tip - size * 1.5 : tip + size * 1.5;
+      shape = svg`<polygon class="gauge-dial-triangle"
+        points=${points(layout, [[-size, base], [size, base], [0, tip]])} stroke="none" />`;
+      break;
+    }
+    case 'dot': {
+      const [cx, cy] = pt(layout, 0, thickness / 2);
+      shape = svg`<circle class="gauge-dial-dot" cx=${cx} cy=${cy} r=${size} stroke="none" />`;
+      break;
+    }
+    default:
+      return nothing;
+  }
+
   const pos = valueToPos(value, layout);
-  const startPos = valueToPos(resolveDialStartValue(config, layout), layout);
-
-  let color = dial.color;
-  if (color === 'segment' && config.segments && config.segments.length > 0) {
-    color = getSegmentColor(value, config.segments, 'var(--primary-color)');
-  }
-
-  const clipId = `${instanceId}-dial-clip`;
-
-  if (layout.orientation === 'horizontal') {
-    const dialLength = Math.max(1, dial.length ?? layout.trackHeight);
-    switch (dial.style) {
-      case 'bar-fill': {
-        const barX = Math.min(startPos, pos);
-        const barWidth = Math.abs(pos - startPos);
-        return svg`
-          <defs>
-            <clipPath id="${clipId}">
-              <rect x="${layout.trackX}" y="${layout.trackY}" width="${layout.trackWidth}" height="${layout.trackHeight}"
-                rx="${endRadius}" ry="${endRadius}" />
-            </clipPath>
-          </defs>
-          <rect x="${barX}" y="${layout.trackY}" width="${Math.max(0, barWidth)}" height="${layout.trackHeight}"
-            fill="${color}" clip-path="url(#${clipId})" class="gauge-dial-bar" />
-        `;
-      }
-      case 'needle': {
-        const needleW = dial.size ?? 3;
-        const top = layout.trackY;
-        const bottom = top + dialLength;
-        const arrowHalfWidth = Math.max(4, needleW + 1);
-        const arrowProtrusion = 1;
-        const arrowDepth = Math.min(layout.trackHeight - 1, Math.max(5, needleW + 3));
-        const arrowBaseY = top - arrowProtrusion;
-        const arrowTipY = top + arrowDepth;
-        return svg`
-          <line x1="${pos}" y1="${top}" x2="${pos}" y2="${bottom}"
-            stroke="${color}" stroke-width="${needleW}" stroke-linecap="round" class="gauge-dial-needle" />
-          <polygon points="${pos - arrowHalfWidth},${arrowBaseY} ${pos + arrowHalfWidth},${arrowBaseY} ${pos},${arrowTipY}"
-            fill="${color}" />
-        `;
-      }
-      case 'triangle': {
-        const sz = dial.size ?? 6;
-        const base = layout.trackY + layout.trackHeight + 2;
-        return svg`
-          <polygon points="${pos - sz},${base + sz * 1.5} ${pos + sz},${base + sz * 1.5} ${pos},${base}"
-            fill="${color}" class="gauge-dial-triangle" />
-        `;
-      }
-      case 'dot': {
-        const r = dial.size ?? 5;
-        const cy = layout.trackY + layout.trackHeight / 2;
-        return svg`
-          <circle cx="${pos}" cy="${cy}" r="${r}" fill="${color}" class="gauge-dial-dot" />
-        `;
-      }
-      case 'line': {
-        const lw = dial.size ?? 3;
-        return svg`
-          <line x1="${pos}" y1="${layout.trackY}" x2="${pos}" y2="${layout.trackY + dialLength}"
-            stroke="${color}" stroke-width="${lw}" stroke-linecap="round" class="gauge-dial-line" />
-        `;
-      }
-      default:
-        return svg``;
-    }
-  } else {
-    // Vertical
-    switch (dial.style) {
-      case 'bar-fill': {
-        const barY = Math.min(startPos, pos);
-        const barHeight = Math.abs(pos - startPos);
-        return svg`
-          <defs>
-            <clipPath id="${clipId}">
-              <rect x="${layout.trackX}" y="${layout.trackY}" width="${layout.trackWidth}" height="${layout.trackHeight}"
-                rx="${endRadius}" ry="${endRadius}" />
-            </clipPath>
-          </defs>
-          <rect x="${layout.trackX}" y="${barY}" width="${layout.trackWidth}" height="${Math.max(0, barHeight)}"
-            fill="${color}" clip-path="url(#${clipId})" class="gauge-dial-bar" />
-        `;
-      }
-      case 'needle': {
-        const needleW = dial.size ?? 3;
-        const left = layout.trackX - 4;
-        const right = layout.trackX + layout.trackWidth + 4;
-        return svg`
-          <line x1="${left}" y1="${pos}" x2="${right}" y2="${pos}"
-            stroke="${color}" stroke-width="${needleW}" stroke-linecap="round" class="gauge-dial-needle" />
-          <polygon points="${left - 2},${pos - 4} ${left - 2},${pos + 4} ${left + 3},${pos}"
-            fill="${color}" />
-        `;
-      }
-      case 'triangle': {
-        const sz = dial.size ?? 6;
-        const base = layout.trackX + layout.trackWidth + 2;
-        return svg`
-          <polygon points="${base + sz * 1.5},${pos - sz} ${base + sz * 1.5},${pos + sz} ${base},${pos}"
-            fill="${color}" class="gauge-dial-triangle" />
-        `;
-      }
-      case 'dot': {
-        const r = dial.size ?? 5;
-        const cx = layout.trackX + layout.trackWidth / 2;
-        return svg`
-          <circle cx="${cx}" cy="${pos}" r="${r}" fill="${color}" class="gauge-dial-dot" />
-        `;
-      }
-      case 'line': {
-        const lw = dial.size ?? 3;
-        return svg`
-          <line x1="${layout.trackX}" y1="${pos}" x2="${layout.trackX + layout.trackWidth}" y2="${pos}"
-            stroke="${color}" stroke-width="${lw}" stroke-linecap="round" class="gauge-dial-line" />
-        `;
-      }
-      default:
-        return svg``;
-    }
-  }
+  const transform = layout.vertical ? `translate(0px, ${pos}px)` : `translate(${pos}px, 0px)`;
+  return svg`
+    <g class="gauge-dial" style=${styleMap({ transform, fill: color, stroke: color })}>${shape}</g>
+  `;
 }
 
 // ---- History markers ----
 
-export function renderHistory(
-  historyData: HistoryData | null,
+function renderHistory(
+  history: HistoryData | null,
   config: LinearGaugeCardConfig,
   layout: GaugeLayout,
-): TemplateResult {
-  if (!historyData) return svg``;
-  const h = { ...DEFAULT_HISTORY, ...config.history };
+): TemplateResult | typeof nothing {
+  if (!history) return nothing;
+  const h = withDefaults(DEFAULT_HISTORY, config.history);
+  if (!h.enabled) return nothing;
+
   const parts: TemplateResult[] = [];
+  const size = HISTORY_MARKER_SIZE;
+  const marker = (value: number, color: string, cls: string) => {
+    const pos = valueToPos(value, layout);
+    const tip = -2;
+    const base = tip - size * 1.8;
+    return svg`<polygon class=${cls} fill=${cssColor(color)}
+      points=${points(layout, [[pos - size, base], [pos + size, base], [pos, tip]])} />`;
+  };
 
-  const showMinMax = h.mode === 'minmax' || h.mode === 'both';
-  const showDots = h.mode === 'dots' || h.mode === 'both';
-  const showAverage = h.mode === 'average';
+  if (h.mode === 'minmax' || h.mode === 'both') {
+    parts.push(marker(history.min, h.minColor, 'history-min'));
+    parts.push(marker(history.max, h.maxColor, 'history-max'));
+  }
 
-  if (showMinMax) {
-    const minPos = valueToPos(historyData.min, layout);
-    const maxPos = valueToPos(historyData.max, layout);
-
-    if (layout.orientation === 'horizontal') {
-      const markerY = layout.trackY - 2;
-      const sz = 3;
-      // Min marker (down-pointing triangle above track)
-      parts.push(svg`
-        <polygon points="${minPos - sz},${markerY - sz * 1.8} ${minPos + sz},${markerY - sz * 1.8} ${minPos},${markerY}"
-          fill="${h.minColor}" class="history-min" />
-      `);
-      // Max marker
-      parts.push(svg`
-        <polygon points="${maxPos - sz},${markerY - sz * 1.8} ${maxPos + sz},${markerY - sz * 1.8} ${maxPos},${markerY}"
-          fill="${h.maxColor}" class="history-max" />
-      `);
-    } else {
-      const markerX = layout.trackX + layout.trackWidth + 2;
-      const sz = 3;
-      // Min: right-pointing triangle
-      parts.push(svg`
-        <polygon points="${markerX},${minPos} ${markerX + sz * 1.8},${minPos - sz} ${markerX + sz * 1.8},${minPos + sz}"
-          fill="${h.minColor}" class="history-min" />
-      `);
-      // Max
-      parts.push(svg`
-        <polygon points="${markerX},${maxPos} ${markerX + sz * 1.8},${maxPos - sz} ${markerX + sz * 1.8},${maxPos + sz}"
-          fill="${h.maxColor}" class="history-max" />
-      `);
+  if (h.mode === 'average') {
+    // Zero readings are treated as "off" and left out of the average.
+    const values = history.values.filter((entry) => Number.isFinite(entry.value) && entry.value !== 0);
+    if (values.length > 0) {
+      const average = values.reduce((sum, entry) => sum + entry.value, 0) / values.length;
+      parts.push(marker(average, h.avgColor, 'history-avg'));
     }
   }
 
-  if (showAverage && historyData.values.length > 0) {
-    const averageValues = historyData.values.filter(
-      (entry) => Number.isFinite(entry.value) && entry.value !== 0,
-    );
-
-    if (averageValues.length > 0) {
-      const avgValue =
-        averageValues.reduce((sum, entry) => sum + entry.value, 0) / averageValues.length;
-      const avgPos = valueToPos(avgValue, layout);
-
-      if (layout.orientation === 'horizontal') {
-        const markerY = layout.trackY - 2;
-        const sz = 3;
-        parts.push(svg`
-          <polygon points="${avgPos - sz},${markerY - sz * 1.8} ${avgPos + sz},${markerY - sz * 1.8} ${avgPos},${markerY}"
-            fill="${h.avgColor}" class="history-avg" />
-        `);
-      } else {
-        const markerX = layout.trackX + layout.trackWidth + 2;
-        const sz = 3;
-        parts.push(svg`
-          <polygon points="${markerX},${avgPos} ${markerX + sz * 1.8},${avgPos - sz} ${markerX + sz * 1.8},${avgPos + sz}"
-            fill="${h.avgColor}" class="history-avg" />
-        `);
-      }
-    }
-  }
-
-  if (showDots && historyData.values.length > 0) {
-    // Sample down to at most ~50 dots to avoid clutter
-    const maxDots = 50;
-    const step = Math.max(1, Math.floor(historyData.values.length / maxDots));
-    const sampled = historyData.values.filter((_, i) => i % step === 0);
-
-    for (const entry of sampled) {
-      const pos = valueToPos(entry.value, layout);
-      if (layout.orientation === 'horizontal') {
-        parts.push(svg`
-          <circle cx="${pos}" cy="${layout.trackY + layout.trackHeight / 2}" r="${h.dotSize}"
-            fill="${h.dotColor}" opacity="0.6" class="history-dot" />
-        `);
-      } else {
-        parts.push(svg`
-          <circle cx="${layout.trackX + layout.trackWidth / 2}" cy="${pos}" r="${h.dotSize}"
-            fill="${h.dotColor}" opacity="0.6" class="history-dot" />
-        `);
-      }
+  if ((h.mode === 'dots' || h.mode === 'both') && history.values.length > 0) {
+    const step = Math.max(1, Math.ceil(history.values.length / MAX_HISTORY_DOTS));
+    const radius = Math.max(0, toNumber(h.dotSize, DEFAULT_HISTORY.dotSize));
+    const color = cssColor(h.dotColor);
+    for (let i = 0; i < history.values.length; i += step) {
+      const [cx, cy] = pt(layout, valueToPos(history.values[i].value, layout), layout.thickness / 2);
+      parts.push(svg`<circle class="history-dot" cx=${cx} cy=${cy} r=${radius} fill=${color} opacity="0.6" />`);
     }
   }
 
   return svg`<g class="history-markers">${parts}</g>`;
+}
+
+// ---- Entry point ----
+
+export interface RenderGaugeOptions {
+  config: LinearGaugeCardConfig;
+  layout: GaugeLayout;
+  /** Unique per card instance; prefixes SVG ids. */
+  id: string;
+  /** `null` draws the empty gauge (unavailable entity). */
+  value: number | null;
+  history: HistoryData | null;
+}
+
+export function renderGauge({ config, layout, id, value, history }: RenderGaugeOptions): TemplateResult {
+  const clip = trackBox(layout);
+  const barFill = (config.dial?.style ?? DEFAULT_DIAL.style) === 'bar-fill';
+
+  return svg`
+    <defs>
+      <clipPath id="${id}-clip">
+        <rect x=${clip.x} y=${clip.y} width=${clip.width} height=${clip.height}
+          rx=${layout.radius} ry=${layout.radius} />
+      </clipPath>
+    </defs>
+    ${renderTrack(config, layout)}
+    ${value === null
+      ? nothing
+      : svg`
+          ${renderSegments(config, layout, id)}
+          ${renderWarnings(config, layout, id)}
+          ${barFill ? renderBar(value, config, layout, id) : nothing}
+          ${renderHistory(history, config, layout)}
+        `}
+    ${renderTicks(config, layout)}
+    ${value !== null && !barFill ? renderIndicator(value, config, layout) : nothing}
+  `;
 }

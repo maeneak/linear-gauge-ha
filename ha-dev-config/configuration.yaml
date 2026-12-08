@@ -1,11 +1,22 @@
 # Loads default set of integrations. Do not remove.
 default_config:
 
-# Load the custom card resource
+# Load the card on every dashboard. (Resources listed under `lovelace:` are
+# ignored while the default dashboard is in storage mode.)
+frontend:
+  extra_module_url:
+    - /local/linear-gauge-card.js
+
+# Example gauges from ui-lovelace.yaml. The default dashboard stays in storage
+# mode so the visual editor can be tried there.
 lovelace:
-  resources:
-    - url: /local/linear-gauge-card.js
-      type: module
+  dashboards:
+    gauge-examples:
+      mode: yaml
+      filename: ui-lovelace.yaml
+      title: Gauge Examples
+      icon: mdi:gauge
+      show_in_sidebar: true
 
 # Example sensors for testing the gauge card
 template:

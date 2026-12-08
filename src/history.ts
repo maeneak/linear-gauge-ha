@@ -4,71 +4,78 @@ export interface HistoryCache {
   entityId: string;
   hours: number;
   timestamp: number;
-  data: HistoryData;
+  data: HistoryData | null;
 }
 
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+/** How often a card asks for a fresh window. */
+export const HISTORY_REFRESH_MS = 5 * 60 * 1000;
+// Slightly shorter than the refresh interval, so a refresh tick never lands on
+// a still-valid cache entry and skips a whole cycle.
+const HISTORY_CACHE_MS = HISTORY_REFRESH_MS - 30 * 1000;
 
+interface CompressedState {
+  /** state */
+  s: string;
+  /** last_updated, seconds since epoch */
+  lu: number;
+  /** last_changed, only present when it differs from `lu` */
+  lc?: number;
+}
+
+/**
+ * Loads the recorded states of one entity over the last `hours` through the
+ * recorder WebSocket API. Returns `null` when there are no numeric states.
+ */
 export async function fetchHistory(
   hass: HomeAssistant,
   entityId: string,
   hours: number,
   cache: { current: HistoryCache | null },
 ): Promise<HistoryData | null> {
-  // Check instance-level cache
+  const cached = cache.current;
   if (
-    cache.current &&
-    cache.current.entityId === entityId &&
-    cache.current.hours === hours &&
-    Date.now() - cache.current.timestamp < CACHE_TTL
+    cached &&
+    cached.entityId === entityId &&
+    cached.hours === hours &&
+    Date.now() - cached.timestamp < HISTORY_CACHE_MS
   ) {
-    return cache.current.data;
+    return cached.data;
   }
 
+  const end = new Date();
+  const start = new Date(end.getTime() - hours * 60 * 60 * 1000);
+
+  let states: CompressedState[];
   try {
-    const end = new Date();
-    const start = new Date(end.getTime() - hours * 60 * 60 * 1000);
-    const startStr = start.toISOString();
-    const endStr = end.toISOString();
-
-    const url = `history/period/${startStr}?filter_entity_id=${entityId}&end_time=${endStr}&minimal_response&no_attributes`;
-
-    const result = await hass.callApi<Array<Array<{ state: string; last_changed: string }>>>(
-      'GET',
-      url,
-    );
-
-    if (!result || result.length === 0 || result[0].length === 0) {
-      return null;
-    }
-
-    const states = result[0];
-    const values: { time: number; value: number }[] = [];
-    let min = Infinity;
-    let max = -Infinity;
-
-    for (const entry of states) {
-      const val = parseFloat(entry.state);
-      if (isNaN(val) || !isFinite(val)) continue;
-      values.push({ time: new Date(entry.last_changed).getTime(), value: val });
-      if (val < min) min = val;
-      if (val > max) max = val;
-    }
-
-    if (values.length === 0) return null;
-
-    const data: HistoryData = { min, max, values };
-
-    cache.current = {
-      entityId,
-      hours,
-      timestamp: Date.now(),
-      data,
-    };
-
-    return data;
+    const result = await hass.callWS<Record<string, CompressedState[]>>({
+      type: 'history/history_during_period',
+      start_time: start.toISOString(),
+      end_time: end.toISOString(),
+      entity_ids: [entityId],
+      minimal_response: true,
+      no_attributes: true,
+    });
+    states = result?.[entityId] ?? [];
   } catch (err) {
-    console.warn('Linear Gauge Card: Failed to fetch history', err);
+    // Recorder not loaded, or the user may not read history. Do not cache so a
+    // later attempt can succeed.
+    console.warn('Linear Gauge Card: failed to fetch history', err);
     return null;
   }
+
+  const values: { time: number; value: number }[] = [];
+  let min = Infinity;
+  let max = -Infinity;
+
+  for (const entry of states) {
+    const value = parseFloat(entry.s);
+    if (!Number.isFinite(value)) continue;
+    values.push({ time: (entry.lc ?? entry.lu) * 1000, value });
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+
+  const data: HistoryData | null = values.length > 0 ? { min, max, values } : null;
+  cache.current = { entityId, hours, timestamp: Date.now(), data };
+  return data;
 }
