@@ -15,7 +15,7 @@ import {
   TRACK_THICKNESS_CONDENSED,
 } from './const';
 import { HistoryData, LinearGaugeCardConfig, SegmentConfig } from './types';
-import { clamp, decimalsOf, niceStep, toNumber, withDefaults } from './utils';
+import { clamp, decimalsOf, scaleStep, tickOrigin, toNumber, withDefaults } from './utils';
 
 // Average glyph width of a tick label, in em. Only used to reserve space.
 const LABEL_CHAR_WIDTH = 0.58;
@@ -50,9 +50,11 @@ export interface GaugeLayout {
   crossStart: number;
   thickness: number;
   radius: number;
-  /** Scale */
+  /** Scale: major ticks sit at `tickOrigin + i * majorStep` for i from `tickFirst` to `tickLast`. */
   majorStep: number;
-  majorCount: number;
+  tickOrigin: number;
+  tickFirst: number;
+  tickLast: number;
   majorSize: number;
   minorCount: number;
   minorSize: number;
@@ -80,14 +82,15 @@ function resolveEndRadius(config: LinearGaugeCardConfig): number {
  * Major tick spacing. An explicit interval is honoured unless it would pack
  * the ticks into a solid band, in which case a readable one is derived.
  */
-function resolveMajorStep(interval: unknown, range: number, length: number): number {
+function resolveMajorStep(interval: unknown, min: number, max: number, length: number): number {
+  const range = max - min;
   if (!(range > 0)) return 0;
   if (interval !== undefined && interval !== null && interval !== '') {
     const explicit = Number(interval);
     if (!(explicit > 0)) return 0; // 0 hides the scale
     if (range / explicit <= length / MIN_MAJOR_SPACING) return explicit;
   }
-  return niceStep(range);
+  return scaleStep(min, max);
 }
 
 export function formatTick(value: number, decimals: number): string {
@@ -144,21 +147,26 @@ export function computeLayout(
   // -- Scale
   const majorStep = resolveMajorStep(
     config.ticks?.major?.interval,
-    range,
+    min,
+    max,
     Math.max(10, axisLength - minPad * 2),
   );
-  const majorCount = majorStep > 0 ? Math.floor(range / majorStep + 1e-6) : 0;
-  const labelDecimals = majorStep > 0 ? Math.max(decimalsOf(majorStep), decimalsOf(min)) : 0;
+  // Ticks are counted from zero when the range includes it, so 0 always gets
+  // one; the ends of the track then only get a tick if the step lands on them.
+  const origin = tickOrigin(min, max);
+  const tickFirst = majorStep > 0 ? Math.ceil((min - origin) / majorStep - 1e-6) : 0;
+  const tickLast = majorStep > 0 ? Math.floor((max - origin) / majorStep + 1e-6) : -1;
+  const labelDecimals = majorStep > 0 ? Math.max(decimalsOf(majorStep), decimalsOf(origin)) : 0;
   const labels = majorStep > 0 && major.labels !== false;
   const suffixLength = String(major.labelSuffix ?? '').length;
 
   let widestLabel = 0;
   let endLabel = 0;
   if (labels) {
-    for (let i = 0; i <= majorCount; i++) {
-      const chars = formatTick(min + i * majorStep, labelDecimals).length + suffixLength;
+    for (let i = tickFirst; i <= tickLast; i++) {
+      const chars = formatTick(origin + i * majorStep, labelDecimals).length + suffixLength;
       widestLabel = Math.max(widestLabel, chars);
-      if (i === 0 || i === majorCount) endLabel = Math.max(endLabel, chars);
+      if (i === tickFirst || i === tickLast) endLabel = Math.max(endLabel, chars);
     }
   }
   const labelWidth = (chars: number) => chars * LABEL_CHAR_WIDTH * labelFontSize;
@@ -243,7 +251,9 @@ export function computeLayout(
     thickness,
     radius: resolveEndRadius(config),
     majorStep,
-    majorCount,
+    tickOrigin: origin,
+    tickFirst,
+    tickLast,
     majorSize,
     minorCount,
     minorSize,
@@ -409,7 +419,7 @@ function renderTicks(config: LinearGaugeCardConfig, layout: GaugeLayout): Templa
 
   const major = withDefaults(DEFAULT_MAJOR_TICK, config.ticks?.major);
   const minor = withDefaults(DEFAULT_MINOR_TICK, config.ticks?.minor);
-  const { min, max, majorStep, majorCount, thickness, tickGap } = layout;
+  const { min, max, majorStep, tickOrigin: origin, tickFirst, tickLast, thickness, tickGap } = layout;
   const tickStart = thickness + tickGap;
   const epsilon = (max - min) * 1e-9;
 
@@ -422,32 +432,39 @@ function renderTicks(config: LinearGaugeCardConfig, layout: GaugeLayout): Templa
   const minorTicks: TemplateResult[] = [];
   const tickLabels: TemplateResult[] = [];
 
-  for (let i = 0; i <= majorCount; i++) {
-    const value = min + i * majorStep;
-    const pos = valueToPos(value, layout);
+  // Starts one step before the first major tick, so minor ticks also fill a
+  // partial interval at the start of the track.
+  for (let i = tickFirst - 1; i <= tickLast; i++) {
+    const value = origin + i * majorStep;
 
-    if (layout.majorSize > 0) {
-      const [x1, y1] = pt(layout, pos, tickStart);
-      const [x2, y2] = pt(layout, pos, tickStart + layout.majorSize);
-      majorTicks.push(svg`<line x1=${x1} y1=${y1} x2=${x2} y2=${y2} />`);
-    }
+    if (i >= tickFirst) {
+      const pos = valueToPos(value, layout);
 
-    if (layout.labels && i % layout.labelSkip === 0) {
-      const text = `${formatTick(value, layout.labelDecimals)}${suffix}`;
-      const labelStart = tickStart + layout.majorSize;
-      if (layout.vertical) {
-        const [x, y] = pt(layout, pos, labelStart + 3);
-        tickLabels.push(
-          svg`<text class="tick-label" x=${x} y=${y} dy="0.35em" text-anchor="end">${text}</text>`,
-        );
-      } else {
-        const [x, y] = pt(layout, pos, labelStart + layout.labelFontSize);
-        tickLabels.push(svg`<text class="tick-label" x=${x} y=${y} text-anchor="middle">${text}</text>`);
+      if (layout.majorSize > 0) {
+        const [x1, y1] = pt(layout, pos, tickStart);
+        const [x2, y2] = pt(layout, pos, tickStart + layout.majorSize);
+        majorTicks.push(svg`<line x1=${x1} y1=${y1} x2=${x2} y2=${y2} />`);
+      }
+
+      // Thinned labels are counted from the origin too, so 0 keeps its label.
+      if (layout.labels && i % layout.labelSkip === 0) {
+        const text = `${formatTick(value, layout.labelDecimals)}${suffix}`;
+        const labelStart = tickStart + layout.majorSize;
+        if (layout.vertical) {
+          const [x, y] = pt(layout, pos, labelStart + 3);
+          tickLabels.push(
+            svg`<text class="tick-label" x=${x} y=${y} dy="0.35em" text-anchor="end">${text}</text>`,
+          );
+        } else {
+          const [x, y] = pt(layout, pos, labelStart + layout.labelFontSize);
+          tickLabels.push(svg`<text class="tick-label" x=${x} y=${y} text-anchor="middle">${text}</text>`);
+        }
       }
     }
 
     for (let k = 1; k <= layout.minorCount; k++) {
       const minorValue = value + (majorStep * k) / (layout.minorCount + 1);
+      if (minorValue < min - epsilon) continue;
       if (minorValue > max + epsilon) break;
       const minorPos = valueToPos(minorValue, layout);
       const [x1, y1] = pt(layout, minorPos, tickStart);

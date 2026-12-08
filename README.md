@@ -190,6 +190,10 @@ Every color option accepts either
 | `ticks.minor.width` | number | 1 | Minor tick line width |
 | `ticks.minor.color` | string | secondary text color | Minor tick color |
 
+When the range includes 0, ticks are counted from 0, so 0 always has a tick; otherwise they are counted from
+`min`. The automatic interval prefers a step that also puts a tick on both ends: a −45 to 45 gauge gets
+−45, −30, −15, 0, 15, 30, 45. With your own interval the ends only get a tick if the interval divides them.
+
 Labels that would overlap are thinned out automatically. In compact mode tick lengths and the label size are fixed.
 
 ### Indicator
@@ -278,6 +282,9 @@ Existing configurations keep working. A few defaults changed:
 
 - With no `ticks.major.interval` the interval is now chosen from the range (it used to be 10, which was
   unreadable on large ranges). A 0–100 gauge still gets 10.
+- When the range crosses zero, ticks are counted from 0 instead of from `min`, so 0 always has a tick. This
+  moves the ticks only if `min` is not a multiple of the interval: −45 to 45 with an interval of 10 used to
+  show −45, −35 … 45 and now shows −40, −30 … 0 … 40. Use an interval of 15 there to tick both ends as well.
 - Segments behind a `bar-fill` indicator are dimmed so the fill stands out. Set `display.segmentOpacity: 1`
   for the previous look.
 - The gauge no longer reserves empty space above the track, so cards are a little shorter.
